@@ -15,6 +15,10 @@ Usage:
                   trig_sel=0, flush_ms=100)   # n_delay is CYCLES: 16 = 128 ns
     log.run(duration=60, output_dir="run1")   # None = run until Ctrl+C
 
+For long runs pass a run_files.SegmentedRun as `sink` instead of output_dir:
+subruns and segments, each segment renamed from .bin.part to .bin once it is
+closed (see run_files.py).
+
 Record layout (64-bit little-endian):
     bits [45:0]   timestamp   clock cycles since clear_ts (8 ns at 125 MHz)
     bits [47:46]  direction   signed 2-bit: 00 = 0, 01 = +1, 11 = -1
@@ -25,8 +29,13 @@ full averaged value, not the low bits of a positive peak height -- so there is
 no 15-vs-16-bit ambiguity to get wrong.
 
 The timestamp is clock cycles, not microseconds: 2^46 cycles is 6.5 days at
-125 MHz. For a longer run, pass the records through unwrap_ts() before
-converting to seconds; tiepoints.csv makes the rollover unambiguous.
+125 MHz. For a longer run, pass the records through unwrap_ts() (one
+continuous file stream) or unwrap_near() (one piece of a run, placed by its
+tie-points) before converting to seconds.
+
+Time: the FPGA counter sets every time difference; the host clock only places
+the run on the UNIX axis (clock_model). Keep times as seconds since the run
+start (counter * tick) -- a float64 UNIX time only resolves ~240 ns.
 
     ts, energy, direction = unpack(load_run("run1/events_*.bin"))
     a, b, ppm = fit_clock("run1/tiepoints.csv")
@@ -78,6 +87,98 @@ def unwrap_ts(ts):
     return ts + wraps * TS_SPAN
 
 
+def unwrap_near(ts, ref_counter):
+    """Full cycle count for each raw 46-bit timestamp: the value congruent to
+    it modulo 2**46 that lies nearest ref_counter.
+
+    Unlike unwrap_ts() this needs no earlier data, so one piece of a long run
+    can be decoded on its own: take ref_counter from that piece's tie-points
+    (tiepoint_counter). Valid for records within +-3.25 days of the reference.
+    """
+    ts = np.asarray(ts, dtype=np.int64)
+    ref = int(ref_counter)
+    half = TS_SPAN // 2
+    return ref + (ts - ref + half) % TS_SPAN - half
+
+
+def limits_from_config(config):
+    """What configure()/check_settings() need from an FPGA config dict."""
+    acq = config.get('acquisition', {})
+    st = config['modules']['trig_logger'].get('settings', {})
+    return {
+        'clk_hz':        acq.get('clk_hz', CLK_HZ),
+        'frame_len':     acq.get('frame_len', 4096),
+        'max_log_avg':   st.get('MAX_LOG_AVG', 11),
+        # one BRAM, two buffers -> 2**(ADDR_BITS-1) records each
+        'max_frame_len': 1 << (st.get('ADDR_BITS', 13) - 1),
+    }
+
+
+def check_settings(n_avg=256, n_delay=625, dir_thr=0.1, dir_thr_pos=None,
+                   dir_thr_neg=None, trig_sel=0, trig_invert=0, trig_dead=0,
+                   flush_ms=100, frame_len=4096, max_log_avg=11,
+                   max_frame_len=4096, clk_hz=CLK_HZ):
+    """Validate configure()'s arguments without touching the hardware.
+
+    Returns the values configure() writes (log_n_avg instead of n_avg, both
+    thresholds resolved). Raises ValueError on anything the FPGA would
+    silently misread. See configure() for the meaning of each argument.
+    """
+    # frame_len-1 is truncated to ADDR_BITS-1 bits in the FPGA, so 0 would
+    # silently mean a full buffer while the host drained nothing, and
+    # anything above max_frame_len would overlap the two buffers.
+    if not 1 <= int(frame_len) <= max_frame_len:
+        raise ValueError(f"frame_len must be 1..{max_frame_len}, "
+                         f"got {frame_len}")
+
+    if n_avg < 1 or (n_avg & (n_avg - 1)) != 0:
+        raise ValueError(f"n_avg must be a power of two, got {n_avg}")
+    log_n_avg = int(n_avg).bit_length() - 1
+    if log_n_avg > max_log_avg:
+        raise ValueError(f"n_avg must be <= {1 << max_log_avg} "
+                         f"(MAX_LOG_AVG={max_log_avg}), got {n_avg}")
+
+    if not 0 <= int(trig_sel) <= 15:
+        raise ValueError(f"trig_sel must be 0..15, got {trig_sel}")
+
+    if dir_thr_pos is None:
+        dir_thr_pos = abs(dir_thr)
+    if dir_thr_neg is None:
+        dir_thr_neg = -abs(dir_thr)
+    # signed 16-bit registers scaled by 2**15: -1 .. 1-2**-15 of full scale
+    for name, val in (("dir_thr_pos", dir_thr_pos), ("dir_thr_neg", dir_thr_neg)):
+        if not -1.0 <= val <= 1.0 - 2**-15:
+            raise ValueError(f"{name} must be within the ADC full scale "
+                             f"(-1 .. +1), got {val}")
+    if dir_thr_neg > dir_thr_pos:
+        raise ValueError(f"dir_thr_neg ({dir_thr_neg}) is above dir_thr_pos "
+                         f"({dir_thr_pos})")
+
+    # Both are plain cycle counts in 32-bit registers. Check each one:
+    # trig_dead was previously unchecked, and a value that wrapped would
+    # have silently become a short holdoff rather than a long one.
+    for name, val in (("n_delay", n_delay), ("trig_dead", trig_dead)):
+        if int(val) != val or not 0 <= int(val) < (1 << 32):
+            raise ValueError(f"{name} must be a whole number of clock "
+                             f"cycles in 0..2**32-1, got {val!r}")
+
+    if not 0 <= flush_ms * 1e-3 * clk_hz < (1 << 32):
+        raise ValueError(f"flush_ms must be 0..{(1 << 32) / clk_hz * 1e3:.0f}, "
+                         f"got {flush_ms}")
+
+    return {
+        'frame_len':   int(frame_len),
+        'log_n_avg':   log_n_avg,
+        'n_delay':     int(n_delay),
+        'trig_dead':   int(trig_dead),
+        'dir_thr_pos': float(dir_thr_pos),
+        'dir_thr_neg': float(dir_thr_neg),
+        'trig_sel':    int(trig_sel),
+        'trig_invert': int(bool(trig_invert)),
+        'flush_ms':    flush_ms,
+    }
+
+
 class TrigLogger:
     def __init__(self, dev):
         """
@@ -91,12 +192,11 @@ class TrigLogger:
         self.bram_addr = self.rp._to_int(acq['logger_bram'])
         self.cdma_addr = self.rp._to_int(acq['cdma_addr'])
         self.ddr_addr  = self.rp._to_int(acq['ddr_addr'])
-        self.frame_len = acq.get('frame_len', 4096)
-        self.clk_hz    = acq.get('clk_hz', CLK_HZ)
-        st = dev.modules['trig_logger']['settings']
-        self.max_log_avg = st.get('MAX_LOG_AVG', 11)
-        # one BRAM, two buffers -> 2**(ADDR_BITS-1) records each
-        self.max_frame_len = 1 << (st.get('ADDR_BITS', 13) - 1)
+        lim = limits_from_config(dev.config)
+        self.frame_len     = lim['frame_len']
+        self.clk_hz        = lim['clk_hz']
+        self.max_log_avg   = lim['max_log_avg']
+        self.max_frame_len = lim['max_frame_len']
         self.mon       = '/opt/redpitaya/bin/monitor'
         self._armed    = False
 
@@ -128,6 +228,8 @@ class TrigLogger:
         dir_thr      symmetric direction threshold in VOLTS: IN2 >= +dir_thr
                      is +1, <= -dir_thr is -1, in between is 0. Pass
                      dir_thr_pos / dir_thr_neg instead for an asymmetric pair.
+                     (Volts on the LV jumper setting; the register is a
+                     fraction of the ADC full scale.)
         trig_sel     which digital pin, 0-15 = exp_p[0..7] then exp_n[0..7]
         trig_invert  1 = trigger on the falling edge
         flush_ms     MILLISECONDS before a partially filled buffer is
@@ -135,55 +237,28 @@ class TrigLogger:
                      (0 = never). Host-latency housekeeping, not signal
                      timing, which is why this one stays in human units.
         """
-        if frame_len is not None:
-            self.frame_len = frame_len
-        # frame_len-1 is truncated to ADDR_BITS-1 bits in the FPGA, so 0 would
-        # silently mean a full buffer while the host drained nothing, and
-        # anything above max_frame_len would overlap the two buffers.
-        if not 1 <= int(self.frame_len) <= self.max_frame_len:
-            raise ValueError(f"frame_len must be 1..{self.max_frame_len}, "
-                             f"got {self.frame_len}")
-
-        if n_avg < 1 or (n_avg & (n_avg - 1)) != 0:
-            raise ValueError(f"n_avg must be a power of two, got {n_avg}")
-        log_n_avg = int(n_avg).bit_length() - 1
-        if log_n_avg > self.max_log_avg:
-            raise ValueError(f"n_avg must be <= {1 << self.max_log_avg} "
-                             f"(MAX_LOG_AVG={self.max_log_avg}), got {n_avg}")
-
-        if not 0 <= int(trig_sel) <= 15:
-            raise ValueError(f"trig_sel must be 0..15, got {trig_sel}")
-
-        if dir_thr_pos is None:
-            dir_thr_pos = abs(dir_thr)
-        if dir_thr_neg is None:
-            dir_thr_neg = -abs(dir_thr)
-
-        # Both are plain cycle counts in 32-bit registers. Check each one:
-        # trig_dead was previously unchecked, and a value that wrapped would
-        # have silently become a short holdoff rather than a long one.
-        for name, val in (("n_delay", n_delay), ("trig_dead", trig_dead)):
-            if int(val) != val or not 0 <= int(val) < (1 << 32):
-                raise ValueError(f"{name} must be a whole number of clock "
-                                 f"cycles in 0..2**32-1, got {val!r}")
-        n_delay, trig_dead = int(n_delay), int(trig_dead)
+        v = check_settings(n_avg, n_delay, dir_thr, dir_thr_pos, dir_thr_neg,
+                           trig_sel, trig_invert, trig_dead, flush_ms,
+                           self.frame_len if frame_len is None else frame_len,
+                           self.max_log_avg, self.max_frame_len, self.clk_hz)
+        self.frame_len = v['frame_len']
 
         s = self.dev.set_register
         s('trig_logger', 'arm', 0, raw=True)
         s('trig_logger', 'frame_len',   self.frame_len, raw=True)
         # flush_ticks counts clock cycles: the timestamp has no prescaler.
         s('trig_logger', 'flush_ticks', self.cycles(flush_ms * 1e-3), raw=True)
-        s('trig_logger', 'log_n_avg',   log_n_avg, raw=True)
-        s('trig_logger', 'n_delay',     n_delay, raw=True)
-        s('trig_logger', 'trig_dead',   trig_dead, raw=True)
-        s('trig_logger', 'dir_thr_pos', dir_thr_pos)
-        s('trig_logger', 'dir_thr_neg', dir_thr_neg)
-        s('trig_logger', 'trig_sel',    int(trig_sel), raw=True)
-        s('trig_logger', 'trig_invert', int(bool(trig_invert)), raw=True)
+        s('trig_logger', 'log_n_avg',   v['log_n_avg'], raw=True)
+        s('trig_logger', 'n_delay',     v['n_delay'], raw=True)
+        s('trig_logger', 'trig_dead',   v['trig_dead'], raw=True)
+        s('trig_logger', 'dir_thr_pos', v['dir_thr_pos'])
+        s('trig_logger', 'dir_thr_neg', v['dir_thr_neg'])
+        s('trig_logger', 'trig_sel',    v['trig_sel'], raw=True)
+        s('trig_logger', 'trig_invert', v['trig_invert'], raw=True)
 
         self.n_avg     = n_avg
-        self.n_delay   = n_delay
-        self.trig_dead = trig_dead
+        self.n_delay   = v['n_delay']
+        self.trig_dead = v['trig_dead']
 
     # ------------------------------------------------------------ run control
     def arm(self, clear=True):
@@ -218,10 +293,34 @@ class TrigLogger:
         Python 3.13 -- but that is per-point jitter, not bias, and fit_clock()
         averages it out over a run.
         """
+        host_ns, ctr, _ = self.tie_point_rtt()
+        return host_ns, ctr
+
+    def tie_point_rtt(self):
+        """Return (host_unix_ns, fpga_counter_cycles, round_trip_ns).
+
+        Snap and both reads go out as ONE remote shell command, so the window
+        the counter was latched in is one SSH round trip (snap_counter() is
+        six). host_unix_ns is the middle of that window; round_trip_ns is its
+        width, the tie-point's uncertainty.
+        """
+        r = self.dev.modules['trig_logger']['registers']
+        addr = lambda n: self.rp._to_int(r[n]['base']) + self.rp._to_int(r[n]['offset'])
+        ctrl, bit = addr('snap'), 1 << r['snap']['lsb']
+        hi_mask = (1 << (r['ts_snap_hi']['msb'] + 1)) - 1
+        m = self.mon
+        script = (f"sh -lc 'W=$({m} {ctrl}); {m} {ctrl} $(( W | {bit} )) >/dev/null; "
+                  f"{m} {ctrl} $(( W & ~{bit} )) >/dev/null; "
+                  f"{m} {addr('ts_snap_lo')}; {m} {addr('ts_snap_hi')}'")
         t0 = time.time_ns()
-        ctr = self.snap_counter()
+        out = self.rp._sh(script)
         t1 = time.time_ns()
-        return (t0 + t1) // 2, ctr
+        try:
+            lo, hi = (int(x.strip(), 16) for x in out.split())
+        except ValueError:
+            raise RuntimeError(f"tie point: unexpected monitor output {out!r}")
+        ctr = ((hi & hi_mask) << 32) | (lo & 0xFFFFFFFF)
+        return (t0 + t1) // 2, ctr, t1 - t0
 
     def status(self):
         """Read the status bits as a dict (handy during bring-up)."""
@@ -238,6 +337,11 @@ class TrigLogger:
             'energy_now': g('trig_logger', 'energy_now'),
             'dir_now':    self.dir_now(),
         }
+
+    def counters(self):
+        """events / dropped / skipped since arming, with the host time read."""
+        return {'unix_ns': time.time_ns(), 'events': self.total_events(),
+                'dropped': self.dropped(), 'skipped': self.skipped()}
 
     def dropped(self):
         """Records lost because both BRAM buffers were full (host too slow)."""
@@ -296,17 +400,46 @@ dd if=/dev/mem bs=$N count=1 iflag=skip_bytes skip={d} 2>/dev/null | base64
         self.dev.set_register('trig_logger', 'ack', 1, raw=True)
         self.dev.set_register('trig_logger', 'ack', 0, raw=True)
 
+    def _reconnect(self, wait_s, stop):
+        t_end = time.time() + wait_s
+        while time.time() < t_end and not stop[0]:
+            time.sleep(0.1)
+        try:
+            self.rp.disconnect()
+        except Exception:
+            pass
+        self.rp.connect()
+
     def run(self, duration=None, output_dir="events", tie_period_s=1.0,
-            idle_sleep_s=0.001, verbose=True):
+            idle_sleep_s=0.001, verbose=True, sink=None,
+            counters_period_s=60.0, max_retries=20, retry_wait_s=5.0):
         """Continuous acquisition. Ctrl+C stops gracefully.
 
         duration: seconds, or None for infinite.
-        Output: output_dir/events_YYYYMMDD_HH.bin + tiepoints.csv
+        sink: where records and tie-points go. None = the original layout,
+              output_dir/events_YYYYMMDD_HH.bin + tiepoints.csv
+              (run_files.HourlyFiles). Pass a run_files.SegmentedRun for
+              subruns and segments; output_dir is then ignored.
+        counters_period_s: how often events/dropped/skipped are read and
+              handed to the sink, so a long run shows WHEN records were lost.
+        max_retries: consecutive device errors (SSH drop, CDMA error) that
+              are survived by reconnecting, retry_wait_s apart. The logger
+              stays armed in the FPGA meanwhile; a buffer is acked only after
+              it is on disk, so a retry re-reads it rather than losing it.
+
+        Sets self.arm_unix_ns (host time just after the counter was cleared),
+        self.stop_reason ("duration" or "interrupted") and self.n_retries.
         """
-        os.makedirs(output_dir, exist_ok=True)
-        tp_path = os.path.join(output_dir, "tiepoints.csv")
+        import paramiko
+        from .run_files import HourlyFiles
+        if sink is None:
+            sink = HourlyFiles(output_dir)
+        retriable = (OSError, EOFError, RuntimeError, paramiko.SSHException)
 
         self.arm(clear=True)
+        self.arm_unix_ns = time.time_ns()
+        self.stop_reason = None
+        self.n_retries   = 0
 
         stop = [False]
         prev_handler = signal.getsignal(signal.SIGINT)
@@ -316,37 +449,56 @@ dd if=/dev/mem bs=$N count=1 iflag=skip_bytes skip={d} 2>/dev/null | base64
 
         t_end    = (time.time() + duration) if duration else float('inf')
         next_tie = time.time()
+        next_ctr = time.time()
         n_rec    = 0
-        cur_key  = None
-        ef       = None
+        failures = 0
+        need_reconnect = False
 
-        tf = open(tp_path, 'a')
-        if tf.tell() == 0:
-            tf.write("# host_unix_ns,fpga_counter_cycles\n"); tf.flush()
         try:
+            sink.start(self.arm_unix_ns)
             while time.time() < t_end and not stop[0]:
-                if time.time() >= next_tie:
-                    host_ns, ctr = self.tie_point()
-                    tf.write(f"{host_ns},{ctr}\n"); tf.flush(); os.fsync(tf.fileno())
-                    next_tie += tie_period_s
+                sink.poll()
+                try:
+                    if need_reconnect:
+                        self._reconnect(retry_wait_s, stop)
+                        need_reconnect = False
+                        print("  reconnected")
+                    now = time.time()
+                    if now >= next_tie:
+                        sink.tie(*self.tie_point_rtt())
+                        # after a stall, resume the cadence instead of
+                        # firing a burst of catch-up tie-points
+                        next_tie = max(next_tie + tie_period_s, now)
+                    if counters_period_s and now >= next_ctr:
+                        sink.counters(self.counters())
+                        next_ctr = max(next_ctr + counters_period_s, now)
 
-                data = self._drain_once()
-                if data:
-                    key = time.strftime("%Y%m%d_%H", time.localtime())
-                    if key != cur_key:
-                        if ef: ef.close()
-                        ef = open(os.path.join(output_dir, f"events_{key}.bin"), 'ab')
-                        cur_key = key
-                    ef.write(data); ef.flush(); os.fsync(ef.fileno())
-                    self._ack()
-                    n_rec += len(data) // 8
-                else:
-                    time.sleep(idle_sleep_s)
+                    data = self._drain_once()
+                    if data:
+                        sink.write(data)
+                        self._ack()
+                        n_rec += len(data) // 8
+                    else:
+                        time.sleep(idle_sleep_s)
+                    failures = 0
+                except retriable as exc:
+                    failures += 1
+                    self.n_retries += 1
+                    if failures > max_retries:
+                        raise
+                    print(f"  ! device error ({failures}/{max_retries}): {exc!r}"
+                          f" -- reconnecting in {retry_wait_s:g} s")
+                    need_reconnect = True
+            self.stop_reason = "interrupted" if stop[0] else "duration"
         finally:
-            if ef: ef.close()
-            tf.close()
-            self.disarm()
-            signal.signal(signal.SIGINT, prev_handler)
+            try:
+                sink.close()
+            finally:
+                try:
+                    self.disarm()
+                except Exception as exc:
+                    print(f"  ! could not disarm: {exc!r}")
+                signal.signal(signal.SIGINT, prev_handler)
 
         if verbose:
             print(f"Logged {n_rec} records, "
@@ -360,6 +512,8 @@ def fit_clock(tiepoint_path, tick_ns=TICK_NS):
 
     b is ns per counter tick; nominally tick_ns (8.0 at 125 MHz), so ppm is the
     crystal's fractional error against the host's NTP-disciplined clock.
+    Over a short run the host's jitter dominates b; clock_model() is the
+    better tool (counter rate by default, robust offset).
     """
     data = np.loadtxt(tiepoint_path, delimiter=',', comments='#')
     ctr, host_ns = data[:, 1], data[:, 0]
@@ -372,8 +526,106 @@ def counter_to_unix(counter_cycles, a, b):
     """Map an FPGA cycle count -> absolute UNIX time (seconds).
 
     Pass counts through unwrap_ts() first for runs longer than 6.5 days.
+    Resolution is ~250 ns (float64 at 1.8e18 ns); keep counter seconds for
+    anything finer.
     """
     return (a + b * np.asarray(counter_cycles, dtype=float)) / 1e9
+
+
+def tiepoint_counter(host_ns, raw_counter, arm_unix_ns, tick_ns=TICK_NS):
+    """Full (unwrapped) counter of each tie-point, placed by the host clock.
+
+    The host time since arming says roughly how many cycles have passed;
+    that picks the wrap count unambiguously (a wrap is 6.5 days, the host is
+    good to seconds). Lets any piece of a run be decoded on its own.
+    """
+    host_ns = np.asarray(host_ns, dtype=np.int64)
+    raw = np.asarray(raw_counter, dtype=np.int64)
+    expected = (host_ns - int(arm_unix_ns)) / tick_ns
+    k = np.round((expected - raw) / TS_SPAN).astype(np.int64)
+    return raw + k * TS_SPAN
+
+
+def clock_model(host_ns, counter, tick_ns=TICK_NS, mode="nominal", clip=5.0):
+    """Place counter time on the UNIX axis from tie-points.
+
+        t      = counter * tick_ns * 1e-9          seconds since clear_ts
+        t_unix = unix_ref + (t - t_ref) * scale
+
+    The counter sets every time difference. The host clock only supplies the
+    offset -- a robust median, so slow tie-points and NTP steps don't matter.
+
+    mode "nominal": scale = 1, the counter runs at tick_ns exactly. Right when
+                    the device clock is the better one (or locked to a
+                    reference with tick_ns set to match).
+    mode "fit":     scale from a line fit of host vs counter time, i.e. the
+                    crystal is corrected to the host's rate. Used only if the
+                    fitted rate is significant (> 3 sigma); otherwise falls
+                    back to nominal and says so in 'note'.
+
+    The fitted rate and residuals are reported in both modes as diagnostics.
+    rate_ppm > 0 means the FPGA counter runs slow against the host clock.
+    Outliers (> clip * robust sigma) are excluded from the fit and offset.
+    """
+    host_ns = np.asarray(host_ns, dtype=np.int64)
+    counter = np.asarray(counter, dtype=np.int64)
+    if host_ns.size == 0:
+        raise ValueError("clock_model: no tie-points")
+    if mode not in ("nominal", "fit"):
+        raise ValueError(f"clock mode must be 'nominal' or 'fit', got {mode!r}")
+
+    t = counter * (tick_ns * 1e-9)
+    h0 = int(host_ns[0])
+    off = (host_ns - h0) * 1e-9 - t          # host minus counter, seconds
+    t_ref = float(np.median(t))
+    x = t - t_ref
+
+    keep = np.ones(t.size, dtype=bool)
+    c1, c0 = 0.0, float(np.median(off))
+    for _ in range(10):
+        if keep.sum() >= 3 and np.ptp(x[keep]) > 0:
+            c1, c0 = np.polyfit(x[keep], off[keep], 1)
+        r = off - (c0 + c1 * x)
+        mad = 1.4826 * np.median(np.abs(r[keep] - np.median(r[keep])))
+        new = np.abs(r) <= max(clip * mad, 1e-4)   # never clip inside 0.1 ms
+        if (new == keep).all():
+            break
+        keep = new
+
+    rk, xk = r[keep], x[keep]
+    if keep.sum() >= 3 and np.ptp(xk) > 0:
+        c1_err = rk.std(ddof=2) / np.sqrt(np.sum((xk - xk.mean()) ** 2))
+    else:
+        c1_err = float('inf')
+
+    note = ""
+    use_fit = mode == "fit" and np.isfinite(c1_err) and abs(c1) > 3 * c1_err
+    if mode == "fit" and not use_fit:
+        note = "fitted rate not significant over this span; used the nominal rate"
+    if use_fit:
+        scale, offset = 1.0 + float(c1), float(c0)
+    else:
+        scale, offset = 1.0, float(np.median(off[keep]))
+
+    return {
+        'mode':         "fit" if use_fit else "nominal",
+        'unix_ref':     h0 * 1e-9 + t_ref + offset,
+        't_ref':        t_ref,
+        'scale':        scale,
+        'tick_ns':      float(tick_ns),
+        'rate_ppm':     float(c1) * 1e6,
+        'rate_ppm_err': float(c1_err) * 1e6,
+        'resid_rms_ms': float(rk.std()) * 1e3 if rk.size else float('nan'),
+        'resid_max_ms': float(np.abs(rk).max()) * 1e3 if rk.size else float('nan'),
+        'n_tie':        int(t.size),
+        'n_clipped':    int((~keep).sum()),
+        'note':         note,
+    }
+
+
+def to_unix(t, model):
+    """Counter seconds (t = counter * tick) -> UNIX seconds, per clock_model()."""
+    return model['unix_ref'] + (np.asarray(t, dtype=float) - model['t_ref']) * model['scale']
 
 
 def load_run(events_glob):
