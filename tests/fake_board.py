@@ -47,18 +47,21 @@ class FakeDrain:
     """
 
     def __init__(self, buffers=3, count=8, fail_at=None, stuck_ack=False,
-                 state=None):
+                 state=None, reset_at=None):
         self.buffers = buffers
         self.count = count
         self.fail_at = fail_at
         self.stuck_ack = stuck_ack
         self.state = state
+        self.reset_at = reset_at
+        self.reported_reset = False
         self.served = 0
         self.failed = False
         if state and os.path.exists(state):
             saved = json.load(open(state))
             self.served = saved["served"]
             self.failed = saved.get("failed", False)
+            self.reported_reset = saved.get("reported_reset", False)
         self.n_drain = 0
         self.n_ack = 0
         self.pending_ack = False
@@ -68,7 +71,8 @@ class FakeDrain:
 
     def _save(self):
         if self.state:
-            json.dump({"served": self.served, "failed": self.failed},
+            json.dump({"served": self.served, "failed": self.failed,
+                       "reported_reset": self.reported_reset},
                       open(self.state, "w"))
 
     def ack(self):
@@ -106,6 +110,22 @@ class FakeDrain:
     def reg(self, name):
         return 0x21 if self.pending_ack else 0x20
 
+    def reg_at(self, off):
+        """The control word at offset 0; bit 0 is arm.
+
+        With --reset-at N, arm reads 0 once after the Nth drain, which is what
+        an s_axi_aresetn pulse looks like to the host: the bank is zeroed, so
+        arm is gone even though the link is fine.
+        """
+        if off != 0:
+            return 0
+        if (self.reset_at is not None and self.n_drain >= self.reset_at
+                and not self.reported_reset):
+            self.reported_reset = True
+            self._save()
+            return 0
+        return 1
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -114,9 +134,11 @@ def main():
     ap.add_argument("--fail-at", type=int, default=None)
     ap.add_argument("--stuck-ack", action="store_true")
     ap.add_argument("--state", default=None)
+    ap.add_argument("--reset-at", type=int, default=None)
     a = ap.parse_args()
 
-    fake = FakeDrain(a.buffers, a.count, a.fail_at, a.stuck_ack, a.state)
+    fake = FakeDrain(a.buffers, a.count, a.fail_at, a.stuck_ack, a.state,
+                     a.reset_at)
     rp_trig_drain.Drain = lambda cfg: fake
     # main() parses argv[1] as the base64'd register map; the fake ignores it
     sys.argv = [sys.argv[0], base64.b64encode(b"{}").decode()]

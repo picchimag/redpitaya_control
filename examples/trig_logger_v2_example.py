@@ -53,6 +53,12 @@ READ_TIMEOUT_S = 20    # channel read timeout, so a half-open TCP raises
 STALL_S        = 120   # reconnect if nothing has succeeded for this long
 GIVE_UP_S      = 1800  # unbroken failure tolerated before run() raises
 FSYNC_S        = 5.0   # fsync cadence for the open segment (0 = every buffer)
+HEALTH_S       = 2.0   # how often to check the FPGA still has arm set. A PL
+                       # reset (lost MMCM lock on the ADC clock, or an
+                       # FCLK_RESET0_N pulse from the PS) zeroes the register
+                       # bank with no error anywhere, and the logger just
+                       # stops. On detection the settings are rewritten, the
+                       # logger re-armed and a note recorded. 0 = no check.
 PROGRESS_S     = 60    # one-line progress print (0 = silent)
 
 # CONNECT AND SETUP. The JSON holds the bitfile name and the register map.
@@ -86,10 +92,18 @@ sink = SegmentedRun(RUN_DIR, BASE, time.time(), segment_s=SEGMENT_S,
                     subrun_s=SUBRUN_S, clk_hz=log.clk_hz)
 n = log.run(duration=DURATION, sink=sink, tie_period_s=TIE_PERIOD_S,
             give_up_s=GIVE_UP_S, stall_timeout_s=STALL_S,
-            fsync_period_s=FSYNC_S, progress_period_s=PROGRESS_S)
+            fsync_period_s=FSYNC_S, progress_period_s=PROGRESS_S,
+            health_period_s=HEALTH_S)
 
 print(f"{n} records, totals={log.totals}, retries={log.n_retries}, "
-      f"duplicates dropped={log.n_duplicates}")
+      f"duplicates dropped={log.n_duplicates}, "
+      f"fpga_resets={log.n_fpga_resets}")
+if log.n_fpga_resets:
+    print(f"  !! the FPGA logic was reset {log.n_fpga_resets} time(s): the "
+          f"timestamp restarted at 0 each time, so split the records at the "
+          f"boundaries in the subrun _info.json notes before unwrap_ts(), and "
+          f"fit the clock per interval. Chase the cause -- see "
+          f"docs/trig_logger_v2.md.")
 
 # READ BACK the first subrun. For a run of weeks do this per segment instead,
 # using unwrap_near() with that segment's own tie-points -- the 46-bit counter

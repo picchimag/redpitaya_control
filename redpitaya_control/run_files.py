@@ -134,6 +134,22 @@ class HourlyFiles:
     def counters(self, c):
         pass
 
+    def note(self, kind, info):
+        """Append a one-line record of something the run needs flagged.
+
+        Used for fpga_reset: the logic was reset under the acquisition, so the
+        timestamp origin changed and some buffered records were lost. Analysis
+        has to treat each side of it as its own time axis.
+        """
+        path = os.path.join(self.output_dir, "notes.csv")
+        new = not os.path.exists(path)
+        with open(path, "a") as f:
+            if new:
+                f.write("# unix_ns,kind,info_json\n")
+            f.write(f"{time.time_ns()},{kind},{json.dumps(info)}\n")
+            f.flush()
+            os.fsync(f.fileno())
+
     def close(self):
         if self.ef: self.ef.close()
         if self.tf: self.tf.close()
@@ -213,6 +229,20 @@ class SegmentedRun:
                 self.sub['counters_first'] = c
             self.sub['counters_last'] = c
 
+    def note(self, kind, info):
+        """Record something the run needs flagged, in the subrun's info file.
+
+        Used for fpga_reset: the logic was reset under the acquisition, so the
+        timestamp origin changed and some buffered records were lost. Each
+        note carries the new origin, so analysis can fit the clock per
+        interval between resets instead of across one.
+        """
+        entry = {'unix_ns': time.time_ns(), 'kind': kind, 'info': info}
+        if self.sub is not None:
+            self.sub.setdefault('notes', []).append(entry)
+            self._save_sub()
+        self._emit(kind, entry)
+
     def close(self):
         try:
             self._close_segment()
@@ -270,6 +300,7 @@ class SegmentedRun:
             'n_records':      0,
             'segments':       [],
             'skipped_segments': [],
+            'notes':          [],
             'counters_first': None,
             'counters_last':  None,
         }

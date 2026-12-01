@@ -109,6 +109,57 @@ Added on top:
   counter wrap, which also looks like a decrease) and counts it in
   `log.n_duplicates`.
 
+## Recovering from an FPGA logic reset
+
+The AXI register bank in `trig_logger_axi_wrap.v` has exactly one reset:
+
+```verilog
+if (!s_axi_aresetn) for (k=0;k<N_REGS;k=k+1) regs[k] <= 32'd0;
+```
+
+and the block design drives `s_axi_aresetn` from `rst_0/peripheral_aresetn`,
+which `proc_sys_reset` asserts on either of two things: `dcm_locked` dropping
+(i.e. `pll_0` losing lock on `adc_clk_p_i/n_i`), or `FCLK_RESET0_N` being
+pulsed from the PS. Either one **zeroes every setting, clears `arm`, restarts
+the timestamp at 0 and loses whatever was still in the BRAM buffers** — while
+the bitstream stays loaded, Linux is untouched and ssh keeps working. There is
+no error anywhere.
+
+Note that the core's own reset is separate, `frst = ~s_axi_aresetn |
+ctrl_reset`, so a stray write of the `reset` control bit **cannot** produce
+this: it would leave `frame_len`, `n_delay`, the thresholds and `arm` intact,
+because those live in the bank. If you see those at zero, it was
+`s_axi_aresetn`.
+
+Without a check for it the run looks perfectly healthy and silently writes
+nothing until it ends. So `run()` reads the control word every
+`health_period_s` (default 2 s) and, if `arm` has gone, writes every setting
+again, re-arms, and records a note. `log.n_fpga_resets` counts them. This is
+not treated as a link error, so it does not touch the retry budget.
+
+**This changes how you analyse the run.** Each reset starts a new timestamp
+origin at 0, so:
+
+- `unwrap_ts()` across a reset silently produces nonsense. Split the record
+  stream at the reset boundaries first.
+- `fit_clock()` must be run **per interval between resets**, not over the whole
+  stretch.
+- Up to `2 * frame_len` records around each reset are gone, and there is no way
+  to know how many — the note records the upper bound.
+
+The notes carry the boundaries: `notes.csv` for `HourlyFiles`, or the
+`notes` list in each subrun's `_info.json` (and the `on_event` callback) for
+`SegmentedRun`. Each one gives the new `rearm_unix_ns`.
+
+Recovery needs the settings, so `configure()` must have been called before
+`run()`; otherwise `run()` refuses to start rather than discovering it is
+helpless at 3 a.m. Pass `health_period_s=0` to opt out.
+
+Worth saying plainly: this is a workaround, not a fix. A PL reset means the
+clock or the PS did something it should not have, and the data around it is
+suspect regardless. Use `n_fpga_resets` as a diagnostic — if it is not zero,
+chase the cause.
+
 ## Usage
 
 ```python

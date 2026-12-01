@@ -160,6 +160,8 @@ class FastLink:
         self.cdma_timeout_s = cdma_timeout_s
         self.chan = None
         self.buf = bytearray()
+        self.reg_off = None
+        self.bits = None
 
     # --- the map handed to the helper ---------------------------------------
     def _remote_config(self):
@@ -210,8 +212,10 @@ class FastLink:
         finally:
             sftp.close()
 
-        arg = base64.b64encode(
-            json.dumps(self._remote_config()).encode()).decode()
+        cfg = self._remote_config()
+        self.reg_off = cfg["reg_off"]
+        self.bits = cfg["bits"]
+        arg = base64.b64encode(json.dumps(cfg).encode()).decode()
         self.chan = tr.open_session()
         self.chan.set_combine_stderr(False)
         # A read timeout, so a half-open connection raises socket.timeout (an
@@ -328,6 +332,24 @@ class FastLink:
             raise RuntimeError(f"drain helper: unexpected reply {line!r}")
         return int(line[4:])
 
+    def read_reg(self, off):
+        """One register of the bank by byte offset."""
+        line = self._ask(f"R {int(off)}")
+        if not line.startswith("REG "):
+            raise RuntimeError(f"drain helper: unexpected reply {line!r}")
+        return int(line[4:])
+
+    def is_armed(self):
+        """True while the FPGA still has arm set.
+
+        arm lives in the AXI register bank, whose only reset is
+        s_axi_aresetn. So arm reading 0 after the host set it means the PL
+        was reset -- a lost MMCM lock or an FCLK_RESET0_N pulse -- not
+        anything the host did.
+        """
+        control = self.read_reg(self.reg_off["control"])
+        return bool(control & (1 << self.bits["arm"]))
+
     def ping(self):
         if self._ask("P") != "PONG":
             raise RuntimeError("drain helper: bad ping reply")
@@ -348,7 +370,20 @@ class TrigLoggerV2(TrigLogger):
                              keepalive_s=keepalive_s, python=python)
         self.n_duplicates = 0
         self.totals = {'events': 0, 'dropped': 0, 'skipped': 0}
-        self._raw_prev = {'dropped': None, 'skipped': None}
+        self._raw_prev = {'events': None, 'dropped': None, 'skipped': None}
+        self._cfg = None
+        self.n_fpga_resets = 0
+
+    # ------------------------------------------------------------- configure
+    def configure(self, **kw):
+        """As TrigLogger.configure(), but remembers the settings.
+
+        An s_axi_aresetn pulse zeroes the whole register bank, so recovering
+        from one means writing every setting again. Keeping the arguments here
+        is what makes that possible without the caller re-stating them.
+        """
+        super().configure(**kw)
+        self._cfg = dict(kw)
 
     # ----------------------------------------------------------------- bench
     def bench(self, seconds=2.0):
@@ -412,7 +447,7 @@ class TrigLoggerV2(TrigLogger):
             idle_sleep_s=0.001, verbose=True, sink=None,
             counters_period_s=60.0, give_up_s=1800.0, retry_wait_s=2.0,
             max_retry_wait_s=30.0, stall_timeout_s=120.0, fsync_period_s=5.0,
-            progress_period_s=0.0):
+            progress_period_s=0.0, health_period_s=2.0):
         """Continuous acquisition. Ctrl+C stops gracefully.
 
         duration           seconds, or None for no limit
@@ -439,10 +474,24 @@ class TrigLoggerV2(TrigLogger):
                            0 = fsync every buffer, as v1 did.
         progress_period_s  seconds between one-line progress prints
                            (0 = none)
+        health_period_s    how often to check that the FPGA still has arm
+                           set. An s_axi_aresetn pulse -- a lost MMCM lock on
+                           the ADC clock, or an FCLK_RESET0_N pulse from the
+                           PS -- zeroes the whole AXI register bank while the
+                           bitstream stays loaded and ssh keeps working, so
+                           the logger simply stops with no error anywhere.
+                           Without this check a run looks alive and writes
+                           nothing until it ends. On detection the settings
+                           are written again, the logger re-armed, and a
+                           note recorded. 0 disables the check.
 
         Sets self.arm_unix_ns, self.stop_reason ("duration" or "interrupted"),
-        self.n_retries, self.n_duplicates, self.totals.
+        self.n_retries, self.n_duplicates, self.n_fpga_resets, self.totals.
         """
+        if health_period_s and self._cfg is None:
+            raise ValueError(
+                "call configure() before run(), so a reset can be recovered "
+                "from, or pass health_period_s=0 to disable the check")
         import paramiko
         from .run_files import HourlyFiles
         if sink is None:
@@ -454,8 +503,9 @@ class TrigLoggerV2(TrigLogger):
         self.stop_reason = None
         self.n_retries = 0
         self.n_duplicates = 0
+        self.n_fpga_resets = 0
         self.totals = {'events': 0, 'dropped': 0, 'skipped': 0}
-        self._raw_prev = {'dropped': None, 'skipped': None}
+        self._raw_prev = {'events': None, 'dropped': None, 'skipped': None}
 
         # The first connect is not retried: if the board cannot be reached at
         # all there is nothing to salvage, and failing here is clearer than
@@ -477,6 +527,7 @@ class TrigLoggerV2(TrigLogger):
         next_tie = time.time()
         next_ctr = time.time()
         next_prog = time.time() + progress_period_s
+        next_health = time.time() + health_period_s
         n_rec = 0
         last_ts = None
         check_overlap = False
@@ -509,6 +560,15 @@ class TrigLoggerV2(TrigLogger):
                         sink.counters(self._counters())
                         next_ctr = max(next_ctr + counters_period_s, now)
 
+                    if health_period_s and now >= next_health:
+                        next_health = max(next_health + health_period_s, now)
+                        if not self.link.is_armed():
+                            self._recover(sink)
+                            # the timestamp origin has moved, and the buffers
+                            # that could have held a duplicate are gone
+                            last_ts = None
+                            check_overlap = False
+
                     data = self.link.drain()
                     if data:
                         if check_overlap:
@@ -532,7 +592,8 @@ class TrigLoggerV2(TrigLogger):
                         print(f"  {n_rec} records, "
                               f"dropped={self.totals['dropped']}, "
                               f"skipped={self.totals['skipped']}, "
-                              f"retries={self.n_retries}")
+                              f"retries={self.n_retries}, "
+                              f"fpga_resets={self.n_fpga_resets}")
                 except retriable as exc:
                     now = time.monotonic()
                     if bad_since is None:
@@ -570,7 +631,8 @@ class TrigLoggerV2(TrigLogger):
                   f"dropped={self.totals['dropped']}, "
                   f"skipped={self.totals['skipped']}, "
                   f"retries={self.n_retries}, "
-                  f"duplicates dropped={self.n_duplicates}")
+                  f"duplicates dropped={self.n_duplicates}, "
+                  f"fpga_resets={self.n_fpga_resets}")
         return n_rec
 
     # --------------------------------------------------------------- helpers
@@ -578,13 +640,55 @@ class TrigLoggerV2(TrigLogger):
         """events/dropped/skipped with the 32-bit counters un-wrapped."""
         events, dropped, skipped = self.link.raw_counters()
         t, raw = self.totals, self._raw_prev
-        t['events'] = events
-        for name, value in (('dropped', dropped), ('skipped', skipped)):
-            t[name] = accumulate(raw[name], t[name], value)
+        # All three are cumulative across both their register roll and an FPGA
+        # reset (which sets them back to 0 and is handled by seeding raw to 0
+        # in _recover, so the next read's step is the raw value itself).
+        for name, value, bits in (('events', events, 46),
+                                  ('dropped', dropped, 32),
+                                  ('skipped', skipped, 32)):
+            t[name] = accumulate(raw[name], t[name], value, bits)
             raw[name] = value
-        return {'unix_ns': time.time_ns(), 'events': events,
+        return {'unix_ns': time.time_ns(), 'events': t['events'],
                 'dropped': t['dropped'], 'skipped': t['skipped'],
-                'dropped_raw': dropped, 'skipped_raw': skipped}
+                'events_raw': events, 'dropped_raw': dropped,
+                'skipped_raw': skipped, 'fpga_resets': self.n_fpga_resets}
+
+    def _recover(self, sink):
+        """Bring the logger back after the PL was reset under us.
+
+        The register bank is zeroed by an s_axi_aresetn pulse, so arm, every
+        setting and all three counters are gone, along with whatever records
+        were still in the BRAM buffers (up to frame_len of them, plus the
+        other buffer). The bitstream is still loaded, so this is a
+        reconfigure and re-arm, not a reload.
+
+        The new run starts its timestamp at 0, which is why the note matters:
+        unwrap_ts() across the boundary would silently produce nonsense, and
+        fit_clock() has to be run per interval between resets rather than over
+        the whole stretch.
+        """
+        self.n_fpga_resets += 1
+        lost_max = self.frame_len * 2
+        print(f"  ! FPGA logic was reset (#{self.n_fpga_resets}) -- "
+              f"reconfiguring and re-arming; up to {lost_max} buffered "
+              f"records lost, timestamp restarts at 0")
+
+        self.configure(**self._cfg)
+        self.arm(clear=True)
+        self.arm_unix_ns = time.time_ns()
+
+        # The FPGA counters restarted at 0. Seed the previous raw reads with 0
+        # rather than None so the next read adds the new count to the running
+        # totals instead of replacing them.
+        self._raw_prev = {'events': 0, 'dropped': 0, 'skipped': 0}
+
+        info = {'index': self.n_fpga_resets,
+                'rearm_unix_ns': self.arm_unix_ns,
+                'max_records_lost': lost_max,
+                'totals_before': dict(self.totals)}
+        if hasattr(sink, 'note'):
+            sink.note('fpga_reset', info)
+        return info
 
     @staticmethod
     def _sleep_until(t_mono, stop):

@@ -286,7 +286,11 @@ def logger_on(tmp, args):
     log.rp = None
     log.frame_len = 4096
     log.clk_hz = 125_000_000
+    log.max_log_avg = 11
+    log.max_frame_len = 4096
     log._armed = False
+    log._cfg = None
+    log.n_fpga_resets = 0
     log.n_duplicates = 0
     log.totals = {'events': 0, 'dropped': 0, 'skipped': 0}
     log._raw_prev = {'dropped': None, 'skipped': None}
@@ -297,11 +301,17 @@ def logger_on(tmp, args):
         log.link.close()
         log.link.chan = PipeChan(args)
         log.link.buf = bytearray()
+        # the real open() sets these from the config when it ships the map;
+        # the fake board models the control word at offset 0, arm at bit 0
+        log.link.reg_off = {"control": 0}
+        log.link.bits = {"arm": 0}
         log.n_opens += 1
         hello = log.link._line()
         assert hello.startswith("HELLO"), hello
 
     log.link.open = fake_open
+    # run() requires configure() first, so a reset can be replayed
+    log.configure(n_avg=4, n_delay=16, dir_thr=0.1, trig_sel=0, flush_ms=100)
     return log
 
 
@@ -371,6 +381,88 @@ def test_run_survives_a_reconnect():
               f"n={n} on disk={len(ts)}")
 
 
+def test_run_recovers_from_an_fpga_reset():
+    """The PL reset that was happening overnight: s_axi_aresetn pulses, the
+    register bank is zeroed, arm goes to 0 and the logger silently stops.
+
+    ssh keeps working and nothing raises, so without a liveness check the run
+    looks healthy and writes nothing until it ends. Here it must notice,
+    reconfigure, re-arm, and leave a note -- the timestamp restarts at 0, so
+    analysis has to know where the boundary is.
+    """
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        log = logger_on(tmp, ["--buffers", "5", "--count", "16",
+                              "--reset-at", "2",
+                              "--state", os.path.join(tmp, "s.json")])
+        n = log.run(duration=4.0, output_dir=tmp, tie_period_s=0.2,
+                    counters_period_s=0.5, verbose=False,
+                    health_period_s=0.1)
+        check("the reset was detected", log.n_fpga_resets == 1,
+              f"{log.n_fpga_resets} resets")
+        check("the logger was re-armed afterwards",
+              log.dev.writes.count(("arm", 1)) == 2,
+              f"{log.dev.writes.count(('arm', 1))} arms")
+        check("every setting was written again",
+              log.dev.writes.count(("n_delay", 16)) == 2,
+              f"{log.dev.writes.count(('n_delay', 16))} writes")
+        check("acquisition continued past the reset", n == 80, f"{n} records")
+
+        notes = os.path.join(tmp, "notes.csv")
+        check("a note was recorded", os.path.exists(notes))
+        body = open(notes).read()
+        check("the note names the reset and the new origin",
+              "fpga_reset" in body and "rearm_unix_ns" in body, body.strip())
+        check("the note says how many records could have been lost",
+              "max_records_lost" in body)
+        check("no retry was burned on this -- it is not a link error",
+              log.n_retries == 0, f"{log.n_retries} retries")
+
+
+def test_counters_survive_an_fpga_reset():
+    """The FPGA counters restart at 0; the host totals must not go backwards."""
+    log = TrigLoggerV2.__new__(TrigLoggerV2)
+    log.totals = {'events': 0, 'dropped': 0, 'skipped': 0}
+    log._raw_prev = {'events': None, 'dropped': None, 'skipped': None}
+    log.n_fpga_resets = 0
+
+    class L:
+        vals = (1000, 7, 3)
+
+        def raw_counters(self):
+            return self.vals
+
+    log.link = L()
+    log._counters()
+    check("counters read through", log.totals['events'] == 1000,
+          str(log.totals))
+
+    # the reset: registers back to 0, and _recover seeds the previous raw
+    # reads with 0 so the next read adds rather than replaces
+    log._raw_prev = {'events': 0, 'dropped': 0, 'skipped': 0}
+    L.vals = (40, 1, 0)
+    c = log._counters()
+    check("events keep accumulating across the reset",
+          log.totals['events'] == 1040, str(log.totals))
+    check("dropped keeps accumulating across the reset",
+          log.totals['dropped'] == 8, str(log.totals))
+    check("the raw register value is still reported for reference",
+          c['events_raw'] == 40, str(c))
+
+
+def test_run_requires_configure_for_health_checking():
+    log = TrigLoggerV2.__new__(TrigLoggerV2)
+    log._cfg = None
+    raised = None
+    try:
+        log.run(duration=1.0)
+    except Exception as exc:
+        raised = exc
+    check("run() refuses to start unrecoverable",
+          isinstance(raised, ValueError) and "configure()" in str(raised),
+          repr(raised))
+
+
 def test_run_gives_up_eventually():
     """give_up_s is a budget for one bad patch, not a retry count."""
     import tempfile
@@ -435,8 +527,11 @@ def main():
                test_dead_helper_is_retriable, test_dedup,
                test_stuck_ack_is_caught_by_dedup, test_accumulate,
                test_bad_byte_count, test_run_clean,
-               test_run_survives_a_reconnect, test_run_gives_up_eventually,
-               test_fsync_period):
+               test_run_survives_a_reconnect,
+               test_run_recovers_from_an_fpga_reset,
+               test_counters_survive_an_fpga_reset,
+               test_run_requires_configure_for_health_checking,
+               test_run_gives_up_eventually, test_fsync_period):
         print(f"{fn.__name__}:")
         fn()
     n_fail = sum(1 for _, ok, _ in checks if not ok)

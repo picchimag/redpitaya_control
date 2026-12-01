@@ -96,6 +96,17 @@ class Drain:
     def reg(self, name):
         return self.regs.rd(self.reg_off[name])
 
+    def reg_at(self, off):
+        """One register by byte offset in the bank, bounds-checked.
+
+        The host uses this to read the control word back: arm is cleared by an
+        s_axi_aresetn pulse, so a 0 there means the FPGA logic was reset under
+        us even though the bitstream is still loaded.
+        """
+        if off < 0 or off % 4 or off + 4 > self.cfg["reg_span"]:
+            raise RuntimeError("register offset %d out of range" % off)
+        return self.regs.rd(off)
+
     def ctrl_pulse(self, name):
         """Read-modify-write a 0->1->0 pulse on one control bit.
 
@@ -208,6 +219,8 @@ def main():
                 out.write(b"CNT %d %d %d\n" % d.counters())
             elif cmd == "S":
                 out.write(b"STA %d\n" % d.reg("status"))
+            elif cmd.startswith("R "):
+                out.write(b"REG %d\n" % d.reg_at(int(cmd[2:])))
             elif cmd == "P":
                 out.write(b"PONG\n")
             elif cmd == "Q":
