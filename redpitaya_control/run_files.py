@@ -69,10 +69,35 @@ def write_json_atomic(path, obj, retries=20):
             time.sleep(0.05)
 
 
+# How often appended data is fsync'd. 0 (the default) = on every write, which
+# is what this module has always done. A positive period trades a bounded
+# amount of data on a power cut for a much shorter write path: at a few tens of
+# buffers a second an fsync per buffer is a real part of the loop time, and on
+# Windows FlushFileBuffers is slow enough to throttle the acquisition. Data is
+# always flush()ed to the OS, so a Python-side crash loses nothing either way,
+# and a segment is still fsync'd before it is renamed to .bin -- so a closed
+# segment is durable whatever this is set to.
+_FSYNC_PERIOD_S = 0.0
+_last_fsync = {}
+
+
+def set_fsync_period(seconds):
+    """Set the fsync period for all writers in this process (0 = every write)."""
+    global _FSYNC_PERIOD_S
+    _FSYNC_PERIOD_S = float(seconds)
+
+
 def _fsync_write(f, data):
     f.write(data)
     f.flush()
-    os.fsync(f.fileno())
+    if _FSYNC_PERIOD_S <= 0.0:
+        os.fsync(f.fileno())
+        return
+    now = time.monotonic()
+    key = id(f)
+    if now - _last_fsync.get(key, 0.0) >= _FSYNC_PERIOD_S:
+        os.fsync(f.fileno())
+        _last_fsync[key] = now
 
 
 # ------------------------------------------------------------------- writers
