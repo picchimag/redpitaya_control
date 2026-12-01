@@ -11,17 +11,50 @@ class redpitaya_base:
         self.user   = user
         self.pwd    = pwd
         self.ssh    = None
+        self.helper = None          # rp_helper.RemoteHelper once start_helper() ran
+        self.use_helper = False     # restart it on every connect()
 
     # --- connection ---
     def connect(self):
         self.ssh = paramiko.SSHClient()
         self.ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         self.ssh.connect(self.host, username=self.user, password=self.pwd)
+        if self.use_helper:
+            self._start_helper()
 
     def disconnect(self):
+        if self.helper is not None:
+            try:
+                self.helper.close()
+            except Exception:
+                pass
+            self.helper = None
         if self.ssh:
             self.ssh.close()
             self.ssh = None
+
+    # --- persistent register helper (rp_helper.py) ---
+    def start_helper(self):
+        """Do register access through one Python process left running on the
+        board instead of a remote shell + monitor per word (~1 ms instead of
+        ~25-55 ms per access). Kept on across reconnects. Returns the helper's
+        start-up time in seconds."""
+        self.use_helper = True
+        return self._start_helper()
+
+    def stop_helper(self):
+        self.use_helper = False
+        if self.helper is not None:
+            self.helper.close()
+            self.helper = None
+
+    def _start_helper(self):
+        from .rp_helper import RemoteHelper
+        if self.helper is not None:
+            self.helper.close()
+        self.helper = None
+        self.helper = RemoteHelper(self.ssh).start()
+        return self.helper.startup_s
 
     # --- bitfile programming ---
     def load_bitfile(self, remote='/root/fpga.bit'):
@@ -35,12 +68,16 @@ class redpitaya_base:
     def read_word(self, addr):
         """Read 32-bit word at absolute address (int or hex-string)."""
         a = self._to_int(addr)
+        if self.helper is not None:
+            return self.helper.read(a)
         out = self._sh(f"/opt/redpitaya/bin/monitor {hex(a)}")
         return int(out.strip(), 16)
 
     def read_words(self, addr, count):
         """Read multiple 32-bit words starting at address. Returns list of ints."""
         a = self._to_int(addr)
+        if self.helper is not None:
+            return self.helper.read_words(a, count)
         cmd = f"sh -lc 'for i in $(seq 0 {count-1}); do /opt/redpitaya/bin/monitor $((0x{a:x} + i*4)); done'"
         out = self._sh(cmd)
         # Parse output: one hex value per line
@@ -51,6 +88,8 @@ class redpitaya_base:
         """Write 32-bit word at absolute address (int or hex-string)."""
         a = self._to_int(addr)
         v = self._to_int(value)
+        if self.helper is not None:
+            return self.helper.write(a, v)
         self._sh(f"/opt/redpitaya/bin/monitor {hex(a)} {hex(v)}")
 
     def read_bram_fast(self, bram_addr, cdma_addr, ddr_addr, num_bytes, local_file='/tmp/frame.bin'):
@@ -272,8 +311,11 @@ dd if=/dev/mem bs={byte_count} count=1 iflag=skip_bytes skip={ddr_addr} 2>/dev/n
         Write a bitfield into base+offset (read-modify-write).
         """
         addr = self._to_int(base) + self._to_int(offset)
-        word = self.read_word(addr)
         width = msb - lsb + 1
+        if self.helper is not None:     # the read-modify-write in one round trip
+            mask = ((1 << width) - 1) << lsb
+            return self.helper.rmw(addr, mask, (int(value) & ((1 << width) - 1)) << lsb)
+        word = self.read_word(addr)
         # insert field
         mask = ((1 << width) - 1) << lsb
         neww = (word & ~mask) | (((int(value) & ((1 << width) - 1)) << lsb) & mask)

@@ -24,8 +24,15 @@ SegmentedRun  run / subrun / segment layout for long runs:
     The start times in the names are local time; the _sNNN index keeps the
     order unambiguous across a daylight-saving change.
 
+    Exception: after the FPGA logic was reset under the run, TrigLogger.run
+    (auto_recover) re-arms with a fresh counter and calls restart(). That
+    closes the subrun early and opens the next index at once, with the new
+    arm_unix_ns and a 'restart' entry in its _info.json; later subruns count
+    from there. Each subrun's own arm_unix_ns is the one to decode it with.
+
 A sink has start(arm_unix_ns), poll(), write(bytes), tie(host_ns, ctr, rtt_ns),
-counters(dict) and close(); TrigLogger.run() calls them.
+counters(dict) and close(); TrigLogger.run() calls them. SegmentedRun also
+has restart(arm_unix_ns, why).
 
 Reading: list_subruns(), list_segments(), read_segment(), read_tiepoints().
 """
@@ -145,7 +152,12 @@ class SegmentedRun:
         self.clk_hz     = clk_hz
 
         self.arm_unix_ns = None
-        self.g    = None          # global segment index, counted from the run start
+        # An epoch runs from start() or a restart(): segment g of the epoch
+        # is subrun epoch_sub + g // per_subrun, named from epoch_unix.
+        self.epoch_unix = self.start_unix
+        self.epoch_sub  = 0
+        self.restart_info = None  # why the current epoch began, None for start()
+        self.g    = None          # segment index, counted from the epoch start
         self.sub  = None          # info dict of the open subrun
         self.seg  = None          # info dict of the open segment
         self.sf   = None          # open segment file
@@ -154,8 +166,11 @@ class SegmentedRun:
         self.subruns   = []       # short summaries, one per subrun opened
 
     # names ----------------------------------------------------------------
+    def subrun_start(self, j):
+        return self.epoch_unix + (j - self.epoch_sub) * self.subrun_s
+
     def subrun_name(self, j):
-        return f"{self.base}_{stamp(self.start_unix + j * self.subrun_s)}_s{j:03d}"
+        return f"{self.base}_{stamp(self.subrun_start(j))}_s{j:03d}"
 
     def segment_name(self, subrun_name, k):
         return f"{subrun_name}_{k:03d}"
@@ -188,6 +203,19 @@ class SegmentedRun:
                 self.sub['counters_first'] = c
             self.sub['counters_last'] = c
 
+    def restart(self, arm_unix_ns, why=None):
+        """The logger was re-armed with a fresh counter: close the subrun now
+        and open the next index with the new arm time."""
+        j = self.sub['index'] + 1 if self.sub is not None else self.epoch_sub
+        self.close()
+        self.arm_unix_ns  = int(arm_unix_ns)
+        self.epoch_unix   = time.time()
+        self.epoch_sub    = j
+        self.restart_info = why
+        self.t0 = time.monotonic()
+        self.g  = None
+        self._goto(0)
+
     def close(self):
         try:
             self._close_segment()
@@ -203,13 +231,15 @@ class SegmentedRun:
         skipped = list(range(self.g + 1, g)) if self.g is not None else []
         per = self.per_subrun
         j, k = divmod(g, per)
+        j += self.epoch_sub
+        sub_of = lambda s: self.epoch_sub + s // per
         self._close_segment()
         if self.sub is not None:
-            self.sub['skipped_segments'] += [s % per for s in skipped if s // per == self.sub['index']]
+            self.sub['skipped_segments'] += [s % per for s in skipped if sub_of(s) == self.sub['index']]
         if self.sub is None or self.sub['index'] != j:
             self._close_subrun()
             self._open_subrun(j)
-            self.sub['skipped_segments'] += [s % per for s in skipped if s // per == j]
+            self.sub['skipped_segments'] += [s % per for s in skipped if sub_of(s) == j]
         self._open_segment(k)
         self.g = g
         if skipped:
@@ -229,7 +259,8 @@ class SegmentedRun:
         name = self.subrun_name(j)
         self.sub_dir = os.path.join(self.run_dir, name)
         os.makedirs(self.sub_dir, exist_ok=True)
-        start = self.start_unix + j * self.subrun_s
+        start = self.subrun_start(j)
+        restart = self.restart_info if j == self.epoch_sub else None
         self.sub = {
             'name':           name,
             'index':          j,
@@ -248,6 +279,8 @@ class SegmentedRun:
             'counters_first': None,
             'counters_last':  None,
         }
+        if restart is not None:
+            self.sub['restart'] = restart     # re-armed after an FPGA reset: see the module doc
         self.tf = open(self._sub_path("_tiepoints.csv"), 'x')
         self.tf.write(TIE_HEADER); self.tf.flush()
         self._save_sub()

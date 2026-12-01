@@ -259,6 +259,13 @@ class TrigLogger:
         self.n_avg     = n_avg
         self.n_delay   = v['n_delay']
         self.trig_dead = v['trig_dead']
+        self.flush_ms  = flush_ms
+        # what recover() writes back after the FPGA logic was reset
+        self._configure_kw = dict(n_avg=n_avg, n_delay=n_delay, dir_thr=dir_thr,
+                                  dir_thr_pos=dir_thr_pos, dir_thr_neg=dir_thr_neg,
+                                  trig_sel=trig_sel, trig_invert=trig_invert,
+                                  trig_dead=trig_dead, flush_ms=flush_ms,
+                                  frame_len=self.frame_len)
 
     # ------------------------------------------------------------ run control
     def arm(self, clear=True):
@@ -308,6 +315,12 @@ class TrigLogger:
         addr = lambda n: self.rp._to_int(r[n]['base']) + self.rp._to_int(r[n]['offset'])
         ctrl, bit = addr('snap'), 1 << r['snap']['lsb']
         hi_mask = (1 << (r['ts_snap_hi']['msb'] + 1)) - 1
+        if self.rp.helper is not None:          # one round trip, ~1 ms
+            t0 = time.time_ns()
+            raw = self.rp.helper.snap(ctrl, bit, addr('ts_snap_lo'), addr('ts_snap_hi'))
+            t1 = time.time_ns()
+            ctr = (((raw >> 32) & hi_mask) << 32) | (raw & 0xFFFFFFFF)
+            return (t0 + t1) // 2, ctr, t1 - t0
         m = self.mon
         script = (f"sh -lc 'W=$({m} {ctrl}); {m} {ctrl} $(( W | {bit} )) >/dev/null; "
                   f"{m} {ctrl} $(( W & ~{bit} )) >/dev/null; "
@@ -321,6 +334,46 @@ class TrigLogger:
             raise RuntimeError(f"tie point: unexpected monitor output {out!r}")
         ctr = ((hi & hi_mask) << 32) | (lo & 0xFFFFFFFF)
         return (t0 + t1) // 2, ctr, t1 - t0
+
+    def health(self):
+        """Is the logger still set up as configure() and arm() left it?
+
+        One remote command reads the control word and frame_len. Returns
+        {'ok': bool, 'why': str, 'ctrl': int, 'frame_len': int}. A reset of
+        the FPGA logic clears both (arm bit 0, frame_len 0).
+        """
+        r = self.dev.modules['trig_logger']['registers']
+        addr = lambda n: self.rp._to_int(r[n]['base']) + self.rp._to_int(r[n]['offset'])
+        m = self.mon
+        if self.rp.helper is not None:
+            ctrl, fl = self.rp.helper.read(addr('arm')), self.rp.helper.read(addr('frame_len'))
+        else:
+            out = self.rp._sh(f"sh -lc '{m} {addr('arm')}; {m} {addr('frame_len')}'")
+            try:
+                ctrl, fl = (int(x.strip(), 16) for x in out.split())
+            except ValueError:
+                raise RuntimeError(f"health: unexpected monitor output {out!r}")
+        fl &= (1 << (r['frame_len']['msb'] + 1)) - 1
+        why = []
+        if self._armed and not (ctrl >> r['arm']['lsb']) & 1:
+            why.append("arm bit cleared")
+        if fl != self.frame_len:
+            why.append(f"frame_len {fl} (set {self.frame_len})")
+        return {'ok': not why, 'why': ", ".join(why), 'ctrl': ctrl, 'frame_len': fl}
+
+    def recover(self):
+        """Write the last configure() settings back and re-arm with a fresh
+        counter. Returns the new arm time (host ns). Raises RuntimeError if
+        the settings do not read back."""
+        if not getattr(self, '_configure_kw', None):
+            raise RuntimeError("recover() needs a previous configure()")
+        self.configure(**self._configure_kw)
+        self.arm(clear=True)
+        arm_ns = time.time_ns()
+        h = self.health()
+        if not h['ok']:
+            raise RuntimeError(f"re-arm did not take: {h['why']}")
+        return arm_ns
 
     def status(self):
         """Read the status bits as a dict (handy during bring-up)."""
@@ -372,6 +425,9 @@ class TrigLogger:
         c, d = self.cdma_addr, self.ddr_addr
         R_STATUS = 0x30
         R_COUNT  = 0x34
+        if self.rp.helper is not None:          # same steps, one round trip
+            return self.rp.helper.drain(b + R_STATUS, b + R_COUNT, self.bram_addr,
+                                        self.frame_len, c, d)
         script = f"""sh -lc '
 ST=$({self.mon} $(({b}+{R_STATUS})))
 if [ $((ST & 0x1)) -eq 0 ]; then echo NOTREADY; exit 0; fi
@@ -412,7 +468,9 @@ dd if=/dev/mem bs=$N count=1 iflag=skip_bytes skip={d} 2>/dev/null | base64
 
     def run(self, duration=None, output_dir="events", tie_period_s=1.0,
             idle_sleep_s=0.001, verbose=True, sink=None,
-            counters_period_s=60.0, max_retries=20, retry_wait_s=5.0):
+            counters_period_s=60.0, max_retries=20, retry_wait_s=5.0,
+            on_status=None, status_period_s=5.0,
+            auto_recover=False, health_period_s=10.0, on_reset=None):
         """Continuous acquisition. Ctrl+C stops gracefully.
 
         duration: seconds, or None for infinite.
@@ -426,20 +484,56 @@ dd if=/dev/mem bs=$N count=1 iflag=skip_bytes skip={d} 2>/dev/null | base64
               are survived by reconnecting, retry_wait_s apart. The logger
               stays armed in the FPGA meanwhile; a buffer is acked only after
               it is on disk, so a retry re-reads it rather than losing it.
+        on_status: optional callback(dict) every status_period_s with the
+              elapsed time, records so far, records in the last interval,
+              retries and the last counters() read. Host-side numbers only:
+              it adds no device traffic.
+        auto_recover: what to do when the FPGA logic was reset under the run
+              (its counter jumped off the host clock at a tie-point, or the
+              health() check every health_period_s found the arm bit or
+              frame_len cleared). False: report it and carry on as before,
+              so the logger stays disarmed. True: write the settings back,
+              re-arm with a fresh counter and start a new subrun there
+              (sink.restart), losing a few seconds of data.
+        on_reset: optional callback(dict) for each detected reset, with
+              its time, the reason, the counter before/after and whether
+              (and when) it was recovered. Also kept in self.resets.
 
-        Sets self.arm_unix_ns (host time just after the counter was cleared),
-        self.stop_reason ("duration" or "interrupted") and self.n_retries.
+        Sets self.arm_unix_ns (host time just after the counter was cleared,
+        the latest one after a recovery), self.stop_reason ("duration" or
+        "interrupted"), self.n_retries and self.resets.
         """
         import paramiko
         from .run_files import HourlyFiles
         if sink is None:
             sink = HourlyFiles(output_dir)
         retriable = (OSError, EOFError, RuntimeError, paramiko.SSHException)
+        if auto_recover and not hasattr(sink, 'restart'):
+            raise ValueError("auto_recover needs a sink with restart() (run_files.SegmentedRun)")
 
         self.arm(clear=True)
         self.arm_unix_ns = time.time_ns()
         self.stop_reason = None
         self.n_retries   = 0
+        self.last_counters = None
+        self.resets      = []
+        last_tie = None          # (host_ns, counter) of the last good tie-point
+        pending  = None          # a detected reset still to be recovered
+        tol_ns   = 0.5e9         # counter vs host-clock disagreement that means a reset
+
+        def _reset(reason, host_ns, ctr_before, ctr_after):
+            ev = {'unix_ns': host_ns, 'local': time.strftime('%Y-%m-%d %H:%M:%S',
+                                                             time.localtime(host_ns / 1e9)),
+                  'reason': reason, 'counter_before': ctr_before,
+                  'counter_after': ctr_after, 'recovered': False,
+                  'rearm_unix_ns': None}
+            self.resets.append(ev)
+            if on_reset:
+                on_reset(ev)
+            else:
+                print(f"  ! FPGA logic reset at {ev['local']}: {reason}"
+                      + ("" if auto_recover else " (auto_recover off: not re-armed)"))
+            return ev
 
         stop = [False]
         prev_handler = signal.getsignal(signal.SIGINT)
@@ -450,27 +544,84 @@ dd if=/dev/mem bs=$N count=1 iflag=skip_bytes skip={d} 2>/dev/null | base64
         t_end    = (time.time() + duration) if duration else float('inf')
         next_tie = time.time()
         next_ctr = time.time()
+        next_health = time.time() + health_period_s if health_period_s else float('inf')
         n_rec    = 0
         failures = 0
         need_reconnect = False
+        t_run0 = next_status = time.time()
+        last_status = (t_run0, 0)
 
         try:
             sink.start(self.arm_unix_ns)
             while time.time() < t_end and not stop[0]:
                 sink.poll()
+                if on_status and time.time() >= next_status:
+                    now = time.time()
+                    on_status({'elapsed_s': now - t_run0, 'n_records': n_rec,
+                               'interval_s': now - last_status[0],
+                               'interval_records': n_rec - last_status[1],
+                               'retries': self.n_retries, 'counters': self.last_counters})
+                    last_status = (now, n_rec)
+                    next_status = max(next_status + status_period_s, now)
                 try:
                     if need_reconnect:
                         self._reconnect(retry_wait_s, stop)
                         need_reconnect = False
                         print("  reconnected")
+                    if pending is not None:
+                        # Records still in the FPGA belong to the reset
+                        # logic's counter: re-arming clears them (<~1 s).
+                        arm_ns = self.recover()
+                        self.arm_unix_ns = arm_ns
+                        pending.update(recovered=True, rearm_unix_ns=arm_ns)
+                        sink.restart(arm_ns, dict(pending))
+                        if on_reset:
+                            on_reset(pending)
+                        else:
+                            print(f"  re-armed after {(arm_ns - pending['unix_ns']) / 1e9:.1f} s, new subrun")
+                        pending, last_tie = None, None
+                        next_tie = time.time()
+                        next_health = time.time() + (health_period_s or float('inf'))
                     now = time.time()
                     if now >= next_tie:
-                        sink.tie(*self.tie_point_rtt())
+                        host_ns, ctr, rtt = self.tie_point_rtt()
+                        why = None
+                        if last_tie is not None:
+                            # the counter must advance with the host clock,
+                            # modulo its 46-bit wrap (6.5 days)
+                            exp = last_tie[1] + (host_ns - last_tie[0]) * self.clk_hz / 1e9
+                            off = (ctr - exp + TS_SPAN / 2) % TS_SPAN - TS_SPAN / 2
+                            if abs(off) * 1e9 / self.clk_hz > tol_ns + rtt:
+                                why = (f"counter {last_tie[1]} -> {ctr}, "
+                                       f"{off / self.clk_hz:+.3f} s off the host clock")
+                        if why is None:
+                            sink.tie(host_ns, ctr, rtt)
+                            last_tie = (host_ns, ctr)
+                        else:
+                            ev = _reset(why, host_ns, last_tie[1], ctr)
+                            if auto_recover:
+                                pending = ev
+                            else:
+                                sink.tie(host_ns, ctr, rtt)    # as before: keep logging ties
+                                last_tie = (host_ns, ctr)
                         # after a stall, resume the cadence instead of
                         # firing a burst of catch-up tie-points
                         next_tie = max(next_tie + tie_period_s, now)
+                    if pending is None and now >= next_health:
+                        next_health = now + health_period_s
+                        h = self.health()
+                        # without auto_recover the logger stays reset, so only
+                        # the first failed check is news
+                        if not h['ok'] and (auto_recover or not self.resets):
+                            ev = _reset(h['why'], time.time_ns(),
+                                        last_tie[1] if last_tie else None, None)
+                            if auto_recover:
+                                pending = ev
+                    if pending is not None:
+                        continue
                     if counters_period_s and now >= next_ctr:
-                        sink.counters(self.counters())
+                        self.last_counters = self.counters()
+                        sink.counters(self.last_counters)
                         next_ctr = max(next_ctr + counters_period_s, now)
 
                     data = self._drain_once()
@@ -490,6 +641,24 @@ dd if=/dev/mem bs=$N count=1 iflag=skip_bytes skip={d} 2>/dev/null | base64
                           f" -- reconnecting in {retry_wait_s:g} s")
                     need_reconnect = True
             self.stop_reason = "interrupted" if stop[0] else "duration"
+
+            # Collect what the FPGA still holds at the stop: a partly filled
+            # buffer is only published after flush_ms, so keep draining that
+            # long (the logger is still armed; a few late records come too).
+            if not need_reconnect:
+                t_tail = time.time() + max(2e-3 * getattr(self, 'flush_ms', 100), 0.3)
+                while time.time() < t_tail:
+                    try:
+                        data = self._drain_once()
+                        if data:
+                            sink.write(data)
+                            self._ack()
+                            n_rec += len(data) // 8
+                        else:
+                            time.sleep(idle_sleep_s)
+                    except retriable as exc:
+                        print(f"  ! final drain stopped: {exc!r}")
+                        break
         finally:
             try:
                 sink.close()
