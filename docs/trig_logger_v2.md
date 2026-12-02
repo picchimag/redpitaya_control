@@ -184,6 +184,63 @@ log.run(duration=None, sink=sink, progress_period_s=60)
 Analysis is unchanged — `unpack`, `unwrap_ts`, `unwrap_near`, `fit_clock`,
 `counter_to_unix`, `load_run` all still come from `trig_logger`.
 
+## Clock calibration from the reference square wave
+
+Set `mark_en=True` in `configure()` and the FPGA writes a marker record on
+every direction change, carrying direction code 2 and the flip index in place
+of the energy. With a rubidium- or GPS-derived square wave on IN2 each edge is
+an instant of known absolute time, so the cycles between markers measure what
+the FPGA clock actually ran at — a reciprocal frequency counter gated by the
+reference. See `redpitaya_fpga/docs/trig_logger.md` for the RTL side.
+
+This is the reason not to feed the standard into the ADC clock: `pll_0` losing
+lock pulses `s_axi_aresetn` and wipes the register bank (the failure the
+previous section is about). Markers recover the accuracy in analysis instead.
+
+```python
+log.configure(n_avg=256, n_delay=625, dir_thr=0.0,   # 0 -> one crossing/edge
+              trig_sel=0, flush_ms=100, mark_en=True)
+...
+from redpitaya_control.trig_logger import (split_markers, unpack,
+                                           unpack_markers, unwrap_ts,
+                                           clock_from_markers, counter_to_ref)
+
+raw     = load_run("runs/week1/sub_000/*.bin")
+ev, mk  = split_markers(raw)            # ALWAYS first
+ts, energy, direction = unpack(ev)
+mts, midx = unpack_markers(mk)
+
+c = clock_from_markers(mts, midx, flip_period_s=0.5)   # 1 Hz square -> 2 edges/s
+print(f"{c['ppm_fit']:+.4f} ppm +- {c['sigma_fit']:.1e}, {c['n_lost']} lost")
+
+t = counter_to_ref(unwrap_ts(ts), mts, midx, flip_period_s=0.5)  # seconds
+```
+
+`flip_period_s` is the time between consecutive **edges**, so a 1 Hz square
+wave gives 0.5, not 1.0.
+
+Three things to know:
+
+- **`dir_thr=0`.** With a dead zone one physical transition crosses two
+  thresholds and gives two markers. Zero is the register default and gives
+  exactly one crossing per edge.
+- **The per-interval numbers are mostly counting noise.** A single 0.5 s gate
+  is quantisation-limited to ~6.6×10⁻⁹, far above the oscillator's own 1 s
+  instability. `sigma_inst` tells you where that floor is; smooth before
+  reading anything physical into `f_inst`. The fit (`sigma_fit`) is what gets
+  you to the 10⁻¹³ range — an hour of 2 Hz markers measured 2×10⁻¹⁴ in the
+  tests.
+- **`split_markers()` always comes first.** The mixed stream is not monotonic
+  (an event is stored `n_delay` cycles after the instant it carries, so a
+  marker can precede an event with an earlier timestamp — the RTL testbench
+  shows an 11-cycle backwards step). `unpack()` refuses a stream that still
+  has markers in it, since one decoded as an event is a direction-0 record
+  with a nonsense energy.
+
+For scale: on a simulated oscillator 17 ppm fast and drifting 0.05 ppm/s,
+`counter_to_ref` put independent events within 13.8 ns of their true
+reference time, against 19 ms for the nominal 8 ns/cycle conversion.
+
 ## Requirements and limits
 
 - **`python3` must exist on the board.** Red Pitaya images ship it. If it is
@@ -208,5 +265,10 @@ unwrap and the fsync throttle are all exercised as shipped. Only the ssh
 transport and `/dev/mem` are stubbed.
 
 ```bash
-python3 tests/test_trig_logger_v2.py
+python3 tests/test_trig_logger_v2.py     # driver: link, reconnect, reset recovery
+python3 tests/test_markers.py            # markers: layout + the measurement
 ```
+
+`test_markers.py` checks the measurement against a simulated oscillator with a
+known offset and drift, so a wrong recovered rate fails rather than merely
+being self-consistent.

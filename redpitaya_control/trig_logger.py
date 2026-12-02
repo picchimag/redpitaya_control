@@ -51,17 +51,75 @@ DIR_LSB  = 46
 TS_MASK  = (1 << TS_BITS) - 1
 TS_SPAN  = 1 << TS_BITS          # counter wrap period, in cycles
 
+MARK_CODE = 2                    # direction code 2'b10: a marker, not an event
 CLK_HZ   = 125_000_000           # default; overridden from the config
 TICK_NS  = 1e9 / CLK_HZ          # nominal ns per count (8.0 at 125 MHz)
 
 
-def unpack(u64):
+def dir_code(u64):
+    """The raw 2-bit direction field of each record."""
+    return ((np.asarray(u64, dtype='<u8') >> DIR_LSB) & 0x3).astype(np.uint8)
+
+
+def split_markers(u64):
+    """Split a raw record stream into (events, markers).
+
+    With mark_en set, the FPGA writes a marker record on every direction
+    change, carrying code 2'b10 -- which the direction encoder never produces
+    -- and the flip index in place of the energy. Call this before anything
+    else: a marker decoded as an event would look like a direction-0 record
+    with a nonsense energy.
+
+    Each returned stream is in counter order on its own. The mixed stream is
+    not: an event record is written n_delay cycles after the instant it
+    carries, so a marker can be stored before an event with an earlier
+    timestamp. Splitting first is what makes unwrap_ts() valid.
+    """
+    u64 = np.asarray(u64, dtype='<u8')
+    is_mark = dir_code(u64) == MARK_CODE
+    return u64[~is_mark], u64[is_mark]
+
+
+def unpack_markers(u64):
+    """Decode marker records -> (timestamp_cycles, flip_index).
+
+    flip_index is the FPGA's 16-bit count of direction changes, so a gap in it
+    is a marker that was lost (both BRAM buffers full). Pass it through
+    unwrap_idx() before using it to count reference periods.
+    """
+    u64 = np.asarray(u64, dtype='<u8')
+    ts = (u64 & TS_MASK).astype('u8')
+    idx = ((u64 >> (TS_BITS + 2)) & 0xFFFF).astype(np.uint16)
+    return ts, idx
+
+
+def unwrap_idx(idx):
+    """Undo the 16-bit flip-index roll (every 65536 changes)."""
+    idx = np.asarray(idx, dtype=np.int64)
+    if idx.size == 0:
+        return idx
+    return idx[0] + np.concatenate(([0], np.cumsum(np.diff(idx) % 65536)))
+
+
+def unpack(u64, strict=True):
     """Decode a raw uint64 array -> (timestamp_cycles, energy, direction).
 
     energy    : int16, the boxcar average as the FPGA computed it
     direction : int8 in {-1, 0, +1}
+
+    With strict (the default), refuses a stream that still contains marker
+    records, because they would decode as direction-0 events with a nonsense
+    energy -- silently polluting the energy spectrum. Call split_markers()
+    first. Pass strict=False only to look at a raw stream deliberately.
     """
     u64 = np.asarray(u64, dtype='<u8')
+    if strict:
+        n_mark = int(np.count_nonzero(dir_code(u64) == MARK_CODE))
+        if n_mark:
+            raise ValueError(
+                f"{n_mark} of {u64.size} records are direction-change markers "
+                f"(code 2); call split_markers() first, or unpack(..., "
+                f"strict=False) to decode them as events anyway")
     ts     = (u64 & TS_MASK).astype('u8')
     energy = ((u64 >> (TS_BITS + 2)) & 0xFFFF).astype(np.uint16).view(np.int16)
 
@@ -83,7 +141,13 @@ def unwrap_ts(ts):
     if ts.size == 0:
         return ts
     wraps = np.zeros(ts.size, dtype=np.int64)
-    wraps[1:] = np.cumsum(np.diff(ts) < 0)
+    # A real wrap is a drop of nearly the whole span. A small decrease is the
+    # event/marker interleaving instead -- an event is stored n_delay cycles
+    # after the instant it carries -- and must NOT be counted as a wrap, which
+    # would add 2**46 cycles and ruin everything after it. Split the streams
+    # with split_markers() first and each is monotonic anyway; this threshold
+    # is what makes the function safe if you forget.
+    wraps[1:] = np.cumsum(np.diff(ts) < -(TS_SPAN // 2))
     return ts + wraps * TS_SPAN
 
 
@@ -213,7 +277,7 @@ class TrigLogger:
     def configure(self, n_avg=256, n_delay=625, dir_thr=0.1,
                   dir_thr_pos=None, dir_thr_neg=None, trig_sel=0,
                   trig_invert=0, trig_dead=0, flush_ms=100,
-                  frame_len=None):
+                  frame_len=None, mark_en=False):
         """Configure the logger. Uses dev.set_register for everything.
 
         n_avg        boxcar length in SAMPLES; must be a power of two, up to
@@ -232,6 +296,14 @@ class TrigLogger:
                      fraction of the ADC full scale.)
         trig_sel     which digital pin, 0-15 = exp_p[0..7] then exp_n[0..7]
         trig_invert  1 = trigger on the falling edge
+        mark_en      1 = write a marker record on every direction change, for
+                     clock calibration against a reference square wave on
+                     IN2. Markers carry direction code 2 and the flip index
+                     in place of the energy; split them out with
+                     split_markers() before unpack(). Set dir_thr=0 so each
+                     reference edge gives exactly one crossing. Default off,
+                     because a marker decoded as an event is a silent
+                     pollution of the energy spectrum.
         flush_ms     MILLISECONDS before a partially filled buffer is
                      published, so a low trigger rate still produces data
                      (0 = never). Host-latency housekeeping, not signal
@@ -255,7 +327,9 @@ class TrigLogger:
         s('trig_logger', 'dir_thr_neg', v['dir_thr_neg'])
         s('trig_logger', 'trig_sel',    v['trig_sel'], raw=True)
         s('trig_logger', 'trig_invert', v['trig_invert'], raw=True)
+        s('trig_logger', 'mark_en',     int(bool(mark_en)), raw=True)
 
+        self.mark_en   = bool(mark_en)
         self.n_avg     = n_avg
         self.n_delay   = v['n_delay']
         self.trig_dead = v['trig_dead']
@@ -331,6 +405,8 @@ class TrigLogger:
             'busy':       g('trig_logger', 'busy',       raw=True),
             'avg_ready':  g('trig_logger', 'avg_ready',  raw=True),
             'trig_level': g('trig_logger', 'trig_level', raw=True),
+            'marks':      g('trig_logger', 'marks',      raw=True),
+            'mark_lost':  g('trig_logger', 'mark_lost',  raw=True),
             'events':     self.total_events(),
             'dropped':    self.dropped(),
             'skipped':    self.skipped(),
@@ -520,6 +596,96 @@ def fit_clock(tiepoint_path, tick_ns=TICK_NS):
     b, a = np.polyfit(ctr, host_ns, 1)
     ppm = (b / tick_ns - 1.0) * 1e6
     return a, b, ppm
+
+
+def clock_from_markers(ts, idx, flip_period_s=0.5, tick_ns=TICK_NS):
+    """Measure this clock against the reference square wave on IN2.
+
+    The FPGA timestamps every direction change, and the reference's edges are
+    at known absolute times, so the cycles between consecutive markers are a
+    reciprocal frequency measurement of the FPGA clock gated by the reference.
+    That is the whole point of feeding the standard in as a 1 Hz signal rather
+    than as the ADC clock: no MMCM to lose lock, and the accuracy is recovered
+    here instead.
+
+    ts, idx         from unpack_markers() on the marker stream
+    flip_period_s   seconds between consecutive reference edges. For a 1 Hz
+                    square wave each period has a rising AND a falling edge,
+                    so this is 0.5, not 1.0.
+
+    Returns a dict:
+        t_ref       reference time of each marker (s), from the flip index
+        f_inst      clock frequency over each interval (Hz)
+        ppm_inst    the same as a fractional error against 1/tick_ns
+        sigma_inst  the +-1-count precision of ONE interval, fractional.
+                    f_inst scatter at or near this is quantisation noise, not
+                    the clock moving -- see below. It is an estimate: it
+                    assumes the two edge errors are independent, whereas a
+                    clock sitting at a fixed beat against the reference gives
+                    a deterministic sawtooth instead, up to ~1.2x worse.
+        f_fit       least-squares frequency over the whole span (Hz)
+        ppm_fit     the same as a fractional error, in ppm
+        sigma_fit   fractional precision of f_fit
+        n_lost      markers missing from the index (buffers were full)
+
+    Precision. One edge is localised to +-1 cycle, sigma = tick/sqrt(12) =
+    2.3 ns at 125 MHz, and an interval has two of them, so a single interval
+    of length T has fractional precision 3.3e-9 / T. Over one 0.5 s gate that
+    is 6.6e-9 -- far above the oscillator's own short-term instability, so
+    the per-interval numbers are mostly counting noise and should be smoothed
+    before being read as anything physical. The least-squares fit over N
+    markers spanning T does much better, sigma ~ 2.3e-9*sqrt(12/N)/T, which
+    for an hour of 2 Hz markers is around 1e-13.
+
+    Use counter_to_ref() to actually put the event timestamps on the
+    reference timebase; this function is for seeing what the clock is doing.
+    """
+    ts = unwrap_ts(np.asarray(ts, dtype=np.int64))
+    k = unwrap_idx(idx)
+    if ts.size < 2:
+        raise ValueError(f"need at least 2 markers, got {ts.size}")
+
+    t_ref = (k - k[0]) * float(flip_period_s)
+    dk, dts = np.diff(k), np.diff(ts).astype(float)
+    dt_ref = dk * float(flip_period_s)
+
+    f_nom = 1e9 / tick_ns
+    f_inst = dts / dt_ref
+    sigma_t = tick_ns * 1e-9 / np.sqrt(12.0)      # one edge, seconds
+    sigma_inst = np.sqrt(2.0) * sigma_t / dt_ref
+
+    # ts = f * t_ref + const
+    f_fit, _ = np.polyfit(t_ref, ts.astype(float), 1)
+    resid = ts.astype(float) - np.polyval([f_fit, _], t_ref)
+    span = t_ref[-1] - t_ref[0]
+    sigma_fit = (resid.std(ddof=2) / f_nom) * np.sqrt(12.0 / ts.size) / span \
+        if span > 0 else np.nan
+
+    return {'t_ref': t_ref, 'f_inst': f_inst, 'ppm_inst': (f_inst / f_nom - 1) * 1e6,
+            'sigma_inst': sigma_inst, 'f_fit': f_fit,
+            'ppm_fit': (f_fit / f_nom - 1) * 1e6, 'sigma_fit': sigma_fit,
+            'n_lost': int(dk.sum() - dk.size)}
+
+
+def counter_to_ref(counter_cycles, mark_ts, mark_idx, flip_period_s=0.5):
+    """Put FPGA cycle counts on the reference timebase, in seconds.
+
+    Piecewise-linear between markers, so every drift of the oscillator between
+    one reference edge and the next is taken out -- which is the accuracy the
+    rubidium was for. Returns seconds since the first marker.
+
+    counter_cycles  event timestamps, through unwrap_ts() first
+    mark_ts, mark_idx  from unpack_markers() on the marker stream
+
+    Counts outside the marker span are extrapolated flat by np.interp, so trim
+    to the covered interval if that matters. A gap in the index is harmless:
+    the reference time comes from the index, not from counting markers.
+    """
+    mark_ts = unwrap_ts(np.asarray(mark_ts, dtype=np.int64))
+    k = unwrap_idx(mark_idx)
+    t_ref = (k - k[0]) * float(flip_period_s)
+    return np.interp(np.asarray(counter_cycles, dtype=float),
+                     mark_ts.astype(float), t_ref)
 
 
 def counter_to_unix(counter_cycles, a, b):

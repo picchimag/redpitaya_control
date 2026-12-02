@@ -13,8 +13,10 @@ import time
 
 from redpitaya_control.redpitaya_dev import redpitaya_dev
 from redpitaya_control.run_files import SegmentedRun
-from redpitaya_control.trig_logger import (counter_to_unix, fit_clock,
-                                           load_run, unpack, unwrap_ts)
+from redpitaya_control.trig_logger import (clock_from_markers, counter_to_ref,
+                                           counter_to_unix, fit_clock,
+                                           load_run, split_markers, unpack,
+                                           unpack_markers, unwrap_ts)
 from redpitaya_control.trig_logger_v2 import TrigLoggerV2
 
 # SETTINGS -- everything you would normally touch is here.
@@ -34,7 +36,16 @@ N_DELAY      = 625     # trigger edge -> energy latch, in CLOCK CYCLES of
                        # ~3 cycles of pipeline, so the stored average ends
                        # ~24 ns before this deadline.
 TRIG_DEAD    = 0       # extra holdoff after each record (debounce), in CYCLES
-DIR_THR      = 0.1     # symmetric IN2 threshold in volts
+DIR_THR      = 0.0     # symmetric IN2 threshold in volts. Keep 0 with
+                       # MARK_EN: a dead zone makes one physical edge cross
+                       # two thresholds and emit two markers.
+MARK_EN      = True    # write a marker record on every direction change, so
+                       # the reference square wave on IN2 measures the FPGA
+                       # clock (see docs/trig_logger_v2.md). Markers carry
+                       # direction code 2 -- split_markers() before unpack().
+FLIP_PERIOD_S = 0.5    # seconds between consecutive reference EDGES. A 1 Hz
+                       # square wave has a rising and a falling edge per
+                       # period, so 0.5 -- not 1.0.
 DIR_THR_POS  = None    # set both to override DIR_THR with an asymmetric pair
 DIR_THR_NEG  = None
 TRIG_SEL     = 0       # which DIO pin: 0-7 = exp_p[0..7], 8-15 = exp_n[0..7]
@@ -76,6 +87,7 @@ log.configure(
     trig_invert=TRIG_INVERT,
     trig_dead=TRIG_DEAD,
     flush_ms=FLUSH_MS,
+    mark_en=MARK_EN,
 )
 
 # BRING-UP. trig_level confirms you are on the right DIO pin, avg_ready that
@@ -111,11 +123,31 @@ if log.n_fpga_resets:
 seg = sorted(f for f in os.listdir(RUN_DIR) if f.startswith(BASE))
 if seg:
     sub = os.path.join(RUN_DIR, seg[0])
-    files = os.path.join(sub, "*.bin")
-    ts, energy, direction = unpack(load_run(files))
-    print(f"{len(ts)} records in {seg[0]}")
-    if len(ts):
+    raw = load_run(os.path.join(sub, "*.bin"))
+
+    # Markers come out FIRST, always: the mixed stream is not monotonic, and
+    # unpack() refuses a stream that still contains them.
+    ev, mk = split_markers(raw)
+    ts, energy, direction = unpack(ev)
+    print(f"{len(ev)} events and {len(mk)} markers in {seg[0]}")
+
+    if len(mk) > 2:
+        # The reference square wave measures this clock.
+        c = clock_from_markers(*unpack_markers(mk), flip_period_s=FLIP_PERIOD_S)
+        print(f"clock vs reference: {c['ppm_fit']:+.5f} ppm "
+              f"+- {c['sigma_fit']:.2e} fractional, {c['n_lost']} marker(s) lost")
+        print(f"  one {FLIP_PERIOD_S} s interval is only good to "
+              f"{c['sigma_inst'][0]:.2e} -- f_inst scatter at that level is "
+              f"quantisation, not the clock")
+        # event times on the reference timebase, drift taken out
+        mts, midx = unpack_markers(mk)
+        t_ref = counter_to_ref(unwrap_ts(ts), mts, midx,
+                               flip_period_s=FLIP_PERIOD_S)
+        print(f"  {len(t_ref)} events placed over {t_ref[-1] - t_ref[0]:.3f} s "
+              f"of reference time")
+    elif len(ts):
+        # No markers: fall back to the host-clock tie-points, ~0.1 ppm.
         a, b, ppm = fit_clock(os.path.join(sub, seg[0] + "_tiepoints.csv"))
         t_abs = counter_to_unix(unwrap_ts(ts), a, b)
-        print(f"clock: {b:.4f} ns/cycle ({ppm:+.1f} ppm), "
+        print(f"clock vs host: {b:.4f} ns/cycle ({ppm:+.1f} ppm), "
               f"span {(t_abs[-1] - t_abs[0]):.1f} s")

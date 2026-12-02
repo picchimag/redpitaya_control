@@ -33,6 +33,7 @@
                         "reset":        {"base": "0x40004000", "offset":  0, "msb":  2, "lsb": 2, "signed": false, "log_scale": 0},
                         "snap":         {"base": "0x40004000", "offset":  0, "msb":  3, "lsb": 3, "signed": false, "log_scale": 0},
                         "ack":          {"base": "0x40004000", "offset":  0, "msb":  4, "lsb": 4, "signed": false, "log_scale": 0},
+                        "mark_en":      {"base": "0x40004000", "offset":  0, "msb":  5, "lsb": 5, "signed": false, "log_scale": 0},
                         "frame_len":    {"base": "0x40004000", "offset":  4, "msb": 12, "lsb": 0, "signed": false, "log_scale": 0},
                         "flush_ticks":  {"base": "0x40004000", "offset":  8, "msb": 31, "lsb": 0, "signed": false, "log_scale": 0},
                         "log_n_avg":    {"base": "0x40004000", "offset": 12, "msb":  3, "lsb": 0, "signed": false, "log_scale": 0},
@@ -49,6 +50,7 @@
                         "busy":         {"base": "0x40004000", "offset": 48, "msb":  4, "lsb": 4, "signed": false, "log_scale": 0, "readonly": true},
                         "avg_ready":    {"base": "0x40004000", "offset": 48, "msb":  5, "lsb": 5, "signed": false, "log_scale": 0, "readonly": true},
                         "trig_level":   {"base": "0x40004000", "offset": 48, "msb":  6, "lsb": 6, "signed": false, "log_scale": 0, "readonly": true},
+                        "mark_lost":    {"base": "0x40004000", "offset": 48, "msb":  7, "lsb": 7, "signed": false, "log_scale": 0, "readonly": true},
                         "ready_count":  {"base": "0x40004000", "offset": 52, "msb": 12, "lsb": 0, "signed": false, "log_scale": 0, "readonly": true},
                         "dropped":      {"base": "0x40004000", "offset": 56, "msb": 31, "lsb": 0, "signed": false, "log_scale": 0, "readonly": true},
                         "ts_snap_lo":   {"base": "0x40004000", "offset": 60, "msb": 31, "lsb": 0, "signed": false, "log_scale": 0, "readonly": true},
@@ -57,7 +59,8 @@
                         "events_hi":    {"base": "0x40004000", "offset": 72, "msb": 13, "lsb": 0, "signed": false, "log_scale": 0, "readonly": true},
                         "skipped":      {"base": "0x40004000", "offset": 76, "msb": 31, "lsb": 0, "signed": false, "log_scale": 0, "readonly": true},
                         "energy_now":   {"base": "0x40004000", "offset": 80, "msb": 15, "lsb":  0, "signed": true,  "log_scale": 15, "readonly": true},
-                        "dir_now":      {"base": "0x40004000", "offset": 80, "msb": 17, "lsb": 16, "signed": false, "log_scale": 0, "readonly": true}
+                        "dir_now":      {"base": "0x40004000", "offset": 80, "msb": 17, "lsb": 16, "signed": false, "log_scale": 0, "readonly": true},
+                        "marks":        {"base": "0x40004000", "offset": 84, "msb": 31, "lsb":  0, "signed": false, "log_scale": 0, "readonly": true}
                         }
         }
     }
