@@ -3,6 +3,10 @@
 HourlyFiles   the original layout, output_dir/events_YYYYMMDD_HH.bin +
               tiepoints.csv. Files are appended to.
 
+Either sink also writes clock_cal.json -- the clock calibration measured from
+the trig_logger_clock_count markers -- if it is given a `cal` factory; see
+trig_logger_clock_count.MarkerCal.
+
 SegmentedRun  run / subrun / segment layout for long runs:
 
     <run_dir>/
@@ -11,6 +15,7 @@ SegmentedRun  run / subrun / segment layout for long runs:
             <base>_<subrun start>_s000_001.bin
             <base>_<subrun start>_s000_tiepoints.csv
             <base>_<subrun start>_s000_info.json
+            <base>_<subrun start>_s000_clock_cal.json   with a `cal` factory
         <base>_<subrun start>_s001/
             ...
 
@@ -85,13 +90,20 @@ def _fsync_write(f, data):
 # ------------------------------------------------------------------- writers
 class HourlyFiles:
     """The original TrigLogger.run() layout: events_YYYYMMDD_HH.bin by host
-    wall-clock hour plus tiepoints.csv, all appended to."""
+    wall-clock hour plus tiepoints.csv, all appended to.
 
-    def __init__(self, output_dir):
+    cal   optional factory for a clock-calibration accumulator, e.g.
+          lambda: trig_logger_clock_count.MarkerCal(flip_period_s=0.5).
+          Every buffer is passed to it and its summary() written to
+          clock_cal.json at each hour boundary and at close."""
+
+    def __init__(self, output_dir, cal=None):
         self.output_dir = output_dir
         self.cur_key = None
         self.ef = None
         self.tf = None
+        self.cal_factory = cal
+        self.cal = None
 
     def start(self, arm_unix_ns):
         os.makedirs(self.output_dir, exist_ok=True)
@@ -99,16 +111,31 @@ class HourlyFiles:
         if self.tf.tell() == 0:
             self.tf.write("# host_unix_ns,fpga_counter_cycles\n"); self.tf.flush()
 
+        self.cal = self.cal_factory() if self.cal_factory else None
+
     def poll(self):
         pass
 
     def write(self, data):
         key = time.strftime("%Y%m%d_%H", time.localtime())
         if key != self.cur_key:
-            if self.ef: self.ef.close()
+            if self.ef:
+                self.ef.close()
+                self._write_cal()        # keep it current across a long run
             self.ef = open(os.path.join(self.output_dir, f"events_{key}.bin"), 'ab')
             self.cur_key = key
         _fsync_write(self.ef, data)
+        if self.cal is not None:
+            self.cal.update(data)
+
+    def _write_cal(self):
+        if self.cal is None:
+            return
+        try:
+            write_json_atomic(os.path.join(self.output_dir, "clock_cal.json"),
+                              self.cal.summary())
+        except Exception as exc:          # a derived file must not stop a run
+            print(f"  ! could not write clock_cal.json: {exc!r}")
 
     def tie(self, host_ns, ctr, rtt_ns=None):
         _fsync_write(self.tf, f"{host_ns},{ctr}\n")
@@ -119,6 +146,7 @@ class HourlyFiles:
     def close(self):
         if self.ef: self.ef.close()
         if self.tf: self.tf.close()
+        self._write_cal()
 
 
 class SegmentedRun:
@@ -130,6 +158,9 @@ class SegmentedRun:
                 start_unix + k * subrun_s
     segment_s   seconds per segment file
     subrun_s    seconds per subrun; a whole multiple of segment_s
+    cal         optional factory for a clock-calibration accumulator (see
+                HourlyFiles); one per subrun, its summary written to
+                <subrun>_clock_cal.json at every segment and subrun close.
     on_event    optional callback(kind, info) with kind in "subrun_opened",
                 "segment_closed", "subrun_closed", "segments_skipped".
                 Called from the
@@ -137,7 +168,7 @@ class SegmentedRun:
     """
 
     def __init__(self, run_dir, base, start_unix, segment_s, subrun_s,
-                 on_event=None, clk_hz=None):
+                 on_event=None, clk_hz=None, cal=None):
         n = subrun_s / segment_s
         if segment_s <= 0 or n < 1 or abs(n - round(n)) > 1e-9:
             raise ValueError(f"subrun length ({subrun_s} s) must be a whole "
@@ -150,6 +181,8 @@ class SegmentedRun:
         self.per_subrun = int(round(n))
         self.on_event   = on_event
         self.clk_hz     = clk_hz
+        self.cal_factory = cal
+        self.cal        = None
 
         self.arm_unix_ns = None
         # An epoch runs from start() or a restart(): segment g of the epoch
@@ -189,6 +222,8 @@ class SegmentedRun:
 
     def write(self, data):
         _fsync_write(self.sf, data)
+        if self.cal is not None:
+            self.cal.update(data)
         n = len(data) // 8
         self.seg['n_records'] += n
         self.sub['n_records'] += n
@@ -250,6 +285,16 @@ class SegmentedRun:
 
     def _save_sub(self):
         write_json_atomic(self._sub_path("_info.json"), self.sub)
+
+    def _write_cal(self):
+        if self.cal is None or self.sub is None:
+            return
+        try:
+            write_json_atomic(self._sub_path("_clock_cal.json"),
+                              self.cal.summary())
+        except Exception as exc:          # a derived file must not stop a run
+            print(f"  ! could not write the clock_cal.json of "
+                  f"{self.sub['name']}: {exc!r}")
 
     def _emit(self, kind, info):
         if self.on_event:

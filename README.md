@@ -33,6 +33,8 @@ See `examples/` directory:
 - `iir2nd_coupled_example.py` - Configure coupled IIR filters
 - `iir2nd_direct_example.py` - Configure direct form IIR filters
 - `mca_example.py` - Multi-channel analyzer example
+- `trig_logger_example.py` - Digitally triggered 3-input logger
+- `trig_logger_clock_count_example.py` - The same logger with clock-counting markers against a reference square wave on IN2
 
 ## Structure
 
