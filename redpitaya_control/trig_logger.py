@@ -101,10 +101,32 @@ def unwrap_near(ts, ref_counter):
     return ref + (ts - ref + half) % TS_SPAN - half
 
 
+LOGGER_MODULES = ('trig_logger', 'trig_logger_clock_count')
+
+
+def logger_module(config):
+    """Name of the logger module in an FPGA config dict.
+
+    trig_logger_clock_count has trig_logger's register map plus mark_en,
+    mark_lost and marks, so this driver runs either bitstream. Only the
+    clock-count one can write direction-change markers (configure(mark_en=)).
+    """
+    mods = config.get('modules', {})
+    for name in LOGGER_MODULES:
+        if name in mods:
+            return name
+    raise KeyError(f"no logger module in the FPGA config: expected one of {LOGGER_MODULES}")
+
+
+def has_markers(config):
+    """True if the bitstream can write direction-change markers (mark_en)."""
+    return 'mark_en' in config['modules'][logger_module(config)].get('registers', {})
+
+
 def limits_from_config(config):
     """What configure()/check_settings() need from an FPGA config dict."""
     acq = config.get('acquisition', {})
-    st = config['modules']['trig_logger'].get('settings', {})
+    st = config['modules'][logger_module(config)].get('settings', {})
     return {
         'clk_hz':        acq.get('clk_hz', CLK_HZ),
         'frame_len':     acq.get('frame_len', 4096),
@@ -183,10 +205,14 @@ class TrigLogger:
     def __init__(self, dev):
         """
         dev: a connected redpitaya_dev instance whose config has a
-             'trig_logger' module and an 'acquisition' section.
+             'trig_logger' or 'trig_logger_clock_count' module and an
+             'acquisition' section.
         """
         self.dev = dev
         self.rp  = dev.base
+        self.mod = logger_module(dev.config)
+        self.markers = has_markers(dev.config)   # bitstream can write markers
+        self.mark_en = False
 
         acq = dev.config['acquisition']
         self.bram_addr = self.rp._to_int(acq['logger_bram'])
@@ -213,7 +239,7 @@ class TrigLogger:
     def configure(self, n_avg=256, n_delay=625, dir_thr=0.1,
                   dir_thr_pos=None, dir_thr_neg=None, trig_sel=0,
                   trig_invert=0, trig_dead=0, flush_ms=100,
-                  frame_len=None):
+                  frame_len=None, mark_en=False):
         """Configure the logger. Uses dev.set_register for everything.
 
         n_avg        boxcar length in SAMPLES; must be a power of two, up to
@@ -236,7 +262,18 @@ class TrigLogger:
                      published, so a low trigger rate still produces data
                      (0 = never). Host-latency housekeeping, not signal
                      timing, which is why this one stays in human units.
+        mark_en      trig_logger_clock_count bitstream only: also write a
+                     marker record (direction code 2, the FPGA's flip index
+                     in the energy field) on every change of the IN2
+                     direction code. Use one threshold (dir_thr_pos ==
+                     dir_thr_neg): a dead zone turns one edge into two
+                     changes. Readers must drop or split the markers
+                     (trig_logger_clock_count.split_markers) -- unpack() here
+                     decodes one as a direction-0 record.
         """
+        if mark_en and not self.markers:
+            raise ValueError(f"mark_en needs the trig_logger_clock_count bitstream; "
+                             f"this FPGA config has {self.mod!r}")
         v = check_settings(n_avg, n_delay, dir_thr, dir_thr_pos, dir_thr_neg,
                            trig_sel, trig_invert, trig_dead, flush_ms,
                            self.frame_len if frame_len is None else frame_len,
@@ -244,17 +281,20 @@ class TrigLogger:
         self.frame_len = v['frame_len']
 
         s = self.dev.set_register
-        s('trig_logger', 'arm', 0, raw=True)
-        s('trig_logger', 'frame_len',   self.frame_len, raw=True)
+        s(self.mod, 'arm', 0, raw=True)
+        s(self.mod, 'frame_len',   self.frame_len, raw=True)
         # flush_ticks counts clock cycles: the timestamp has no prescaler.
-        s('trig_logger', 'flush_ticks', self.cycles(flush_ms * 1e-3), raw=True)
-        s('trig_logger', 'log_n_avg',   v['log_n_avg'], raw=True)
-        s('trig_logger', 'n_delay',     v['n_delay'], raw=True)
-        s('trig_logger', 'trig_dead',   v['trig_dead'], raw=True)
-        s('trig_logger', 'dir_thr_pos', v['dir_thr_pos'])
-        s('trig_logger', 'dir_thr_neg', v['dir_thr_neg'])
-        s('trig_logger', 'trig_sel',    v['trig_sel'], raw=True)
-        s('trig_logger', 'trig_invert', v['trig_invert'], raw=True)
+        s(self.mod, 'flush_ticks', self.cycles(flush_ms * 1e-3), raw=True)
+        s(self.mod, 'log_n_avg',   v['log_n_avg'], raw=True)
+        s(self.mod, 'n_delay',     v['n_delay'], raw=True)
+        s(self.mod, 'trig_dead',   v['trig_dead'], raw=True)
+        s(self.mod, 'dir_thr_pos', v['dir_thr_pos'])
+        s(self.mod, 'dir_thr_neg', v['dir_thr_neg'])
+        s(self.mod, 'trig_sel',    v['trig_sel'], raw=True)
+        s(self.mod, 'trig_invert', v['trig_invert'], raw=True)
+        if self.markers:            # always written, so an old setting can't linger
+            s(self.mod, 'mark_en', int(bool(mark_en)), raw=True)
+        self.mark_en   = bool(mark_en)
 
         self.n_avg     = n_avg
         self.n_delay   = v['n_delay']
@@ -265,30 +305,30 @@ class TrigLogger:
                                   dir_thr_pos=dir_thr_pos, dir_thr_neg=dir_thr_neg,
                                   trig_sel=trig_sel, trig_invert=trig_invert,
                                   trig_dead=trig_dead, flush_ms=flush_ms,
-                                  frame_len=self.frame_len)
+                                  frame_len=self.frame_len, mark_en=bool(mark_en))
 
     # ------------------------------------------------------------ run control
     def arm(self, clear=True):
-        self.dev.set_register('trig_logger', 'reset', 1, raw=True)
-        self.dev.set_register('trig_logger', 'reset', 0, raw=True)
+        self.dev.set_register(self.mod, 'reset', 1, raw=True)
+        self.dev.set_register(self.mod, 'reset', 0, raw=True)
         if clear:
-            self.dev.set_register('trig_logger', 'clear_ts', 1, raw=True)
-            self.dev.set_register('trig_logger', 'arm', 1, raw=True)
-            self.dev.set_register('trig_logger', 'clear_ts', 0, raw=True)
+            self.dev.set_register(self.mod, 'clear_ts', 1, raw=True)
+            self.dev.set_register(self.mod, 'arm', 1, raw=True)
+            self.dev.set_register(self.mod, 'clear_ts', 0, raw=True)
         else:
-            self.dev.set_register('trig_logger', 'arm', 1, raw=True)
+            self.dev.set_register(self.mod, 'arm', 1, raw=True)
         self._armed = True
 
     def disarm(self):
-        self.dev.set_register('trig_logger', 'arm', 0, raw=True)
+        self.dev.set_register(self.mod, 'arm', 0, raw=True)
         self._armed = False
 
     def snap_counter(self):
         """Latch and read the 46-bit clock-cycle counter."""
-        self.dev.set_register('trig_logger', 'snap', 1, raw=True)
-        self.dev.set_register('trig_logger', 'snap', 0, raw=True)
-        lo = self.dev.get_register('trig_logger', 'ts_snap_lo', raw=True)
-        hi = self.dev.get_register('trig_logger', 'ts_snap_hi', raw=True)
+        self.dev.set_register(self.mod, 'snap', 1, raw=True)
+        self.dev.set_register(self.mod, 'snap', 0, raw=True)
+        lo = self.dev.get_register(self.mod, 'ts_snap_lo', raw=True)
+        hi = self.dev.get_register(self.mod, 'ts_snap_hi', raw=True)
         return (hi << 32) | lo
 
     def tie_point(self):
@@ -311,7 +351,7 @@ class TrigLogger:
         six). host_unix_ns is the middle of that window; round_trip_ns is its
         width, the tie-point's uncertainty.
         """
-        r = self.dev.modules['trig_logger']['registers']
+        r = self.dev.modules[self.mod]['registers']
         addr = lambda n: self.rp._to_int(r[n]['base']) + self.rp._to_int(r[n]['offset'])
         ctrl, bit = addr('snap'), 1 << r['snap']['lsb']
         hi_mask = (1 << (r['ts_snap_hi']['msb'] + 1)) - 1
@@ -342,7 +382,7 @@ class TrigLogger:
         {'ok': bool, 'why': str, 'ctrl': int, 'frame_len': int}. A reset of
         the FPGA logic clears both (arm bit 0, frame_len 0).
         """
-        r = self.dev.modules['trig_logger']['registers']
+        r = self.dev.modules[self.mod]['registers']
         addr = lambda n: self.rp._to_int(r[n]['base']) + self.rp._to_int(r[n]['offset'])
         m = self.mon
         if self.rp.helper is not None:
@@ -378,41 +418,51 @@ class TrigLogger:
     def status(self):
         """Read the status bits as a dict (handy during bring-up)."""
         g = self.dev.get_register
-        return {
-            'ready':      g('trig_logger', 'ready',      raw=True),
-            'ready_buf':  g('trig_logger', 'ready_buf',  raw=True),
-            'busy':       g('trig_logger', 'busy',       raw=True),
-            'avg_ready':  g('trig_logger', 'avg_ready',  raw=True),
-            'trig_level': g('trig_logger', 'trig_level', raw=True),
+        st = {
+            'ready':      g(self.mod, 'ready',      raw=True),
+            'ready_buf':  g(self.mod, 'ready_buf',  raw=True),
+            'busy':       g(self.mod, 'busy',       raw=True),
+            'avg_ready':  g(self.mod, 'avg_ready',  raw=True),
+            'trig_level': g(self.mod, 'trig_level', raw=True),
             'events':     self.total_events(),
             'dropped':    self.dropped(),
             'skipped':    self.skipped(),
-            'energy_now': g('trig_logger', 'energy_now'),
+            'energy_now': g(self.mod, 'energy_now'),
             'dir_now':    self.dir_now(),
         }
+        if self.markers:
+            st['marks']     = g(self.mod, 'marks', raw=True)
+            st['mark_lost'] = g(self.mod, 'mark_lost', raw=True)
+        return st
 
     def counters(self):
-        """events / dropped / skipped since arming, with the host time read."""
-        return {'unix_ns': time.time_ns(), 'events': self.total_events(),
-                'dropped': self.dropped(), 'skipped': self.skipped()}
+        """events / dropped / skipped since arming, with the host time read
+        (and marks / mark_lost with markers on)."""
+        c = {'unix_ns': time.time_ns(), 'events': self.total_events(),
+             'dropped': self.dropped(), 'skipped': self.skipped()}
+        if self.mark_en:
+            g = self.dev.get_register
+            c['marks'] = g(self.mod, 'marks', raw=True)
+            c['mark_lost'] = g(self.mod, 'mark_lost', raw=True)
+        return c
 
     def dropped(self):
         """Records lost because both BRAM buffers were full (host too slow)."""
-        return self.dev.get_register('trig_logger', 'dropped', raw=True)
+        return self.dev.get_register(self.mod, 'dropped', raw=True)
 
     def skipped(self):
         """Triggers ignored: arrived during n_delay / trig_dead, or before the
         boxcar window was primed. Not a host problem -- a rate problem."""
-        return self.dev.get_register('trig_logger', 'skipped', raw=True)
+        return self.dev.get_register(self.mod, 'skipped', raw=True)
 
     def total_events(self):
-        lo = self.dev.get_register('trig_logger', 'events_lo', raw=True)
-        hi = self.dev.get_register('trig_logger', 'events_hi', raw=True)
+        lo = self.dev.get_register(self.mod, 'events_lo', raw=True)
+        hi = self.dev.get_register(self.mod, 'events_hi', raw=True)
         return (hi << 32) | lo
 
     def dir_now(self):
         """Live direction code decoded to -1 / 0 / +1."""
-        code = self.dev.get_register('trig_logger', 'dir_now', raw=True)
+        code = self.dev.get_register(self.mod, 'dir_now', raw=True)
         return {0: 0, 1: 1, 3: -1}.get(code, 0)
 
     # ----------------------------------------------------------------- drain
@@ -420,7 +470,7 @@ class TrigLogger:
         """CDMA one ready buffer to host. Returns raw bytes or None.
         Does NOT ack -- caller must ack after a durable write."""
         base = self.rp._to_int(
-            self.dev.modules['trig_logger']['registers']['status']['base'])
+            self.dev.modules[self.mod]['registers']['status']['base'])
         b = base
         c, d = self.cdma_addr, self.ddr_addr
         R_STATUS = 0x30
@@ -453,8 +503,8 @@ dd if=/dev/mem bs=$N count=1 iflag=skip_bytes skip={d} 2>/dev/null | base64
         return base64.b64decode(out)
 
     def _ack(self):
-        self.dev.set_register('trig_logger', 'ack', 1, raw=True)
-        self.dev.set_register('trig_logger', 'ack', 0, raw=True)
+        self.dev.set_register(self.mod, 'ack', 1, raw=True)
+        self.dev.set_register(self.mod, 'ack', 0, raw=True)
 
     def _reconnect(self, wait_s, stop):
         t_end = time.time() + wait_s
