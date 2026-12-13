@@ -520,7 +520,8 @@ dd if=/dev/mem bs=$N count=1 iflag=skip_bytes skip={d} 2>/dev/null | base64
             idle_sleep_s=0.001, verbose=True, sink=None,
             counters_period_s=60.0, max_retries=20, retry_wait_s=5.0,
             on_status=None, status_period_s=5.0,
-            auto_recover=False, health_period_s=10.0, on_reset=None):
+            auto_recover=False, health_period_s=10.0, on_reset=None,
+            before_recover=None):
         """Continuous acquisition. Ctrl+C stops gracefully.
 
         duration: seconds, or None for infinite.
@@ -548,6 +549,12 @@ dd if=/dev/mem bs=$N count=1 iflag=skip_bytes skip={d} 2>/dev/null | base64
         on_reset: optional callback(dict) for each detected reset, with
               its time, the reason, the counter before/after and whether
               (and when) it was recovered. Also kept in self.resets.
+        before_recover: optional callback(dict) run before each recovery
+              attempt (after a reconnect), with the pending reset event;
+              e.g. reload the bitstream when the board rebooted into another
+              image. Keys it adds to the event are kept (self.resets,
+              on_reset, sink.restart). An exception from it counts as a
+              device error: reconnect and retry, up to max_retries.
 
         Sets self.arm_unix_ns (host time just after the counter was cleared,
         the latest one after a recovery), self.stop_reason ("duration" or
@@ -621,6 +628,8 @@ dd if=/dev/mem bs=$N count=1 iflag=skip_bytes skip={d} 2>/dev/null | base64
                     if pending is not None:
                         # Records still in the FPGA belong to the reset
                         # logic's counter: re-arming clears them (<~1 s).
+                        if before_recover:
+                            before_recover(pending)
                         arm_ns = self.recover()
                         self.arm_unix_ns = arm_ns
                         pending.update(recovered=True, rearm_unix_ns=arm_ns)
